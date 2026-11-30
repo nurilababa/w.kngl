@@ -73,7 +73,7 @@
       setDoc,
       addDoc,
       updateDoc,
-      deleteDoc, onSnapshot, arrayUnion, arrayRemove, increment, getDoc } from 'firebase/firestore';
+      deleteDoc, onSnapshot, arrayUnion, arrayRemove, increment, getDoc, getDocFromServer, getDocsFromServer } from 'firebase/firestore';
     import {
       Home,
       Bookmark,
@@ -849,6 +849,49 @@
       const [user, setUser] = useState(null);
       const [authReady, setAuthReady] = useState(false);
       const [dbRetry, setDbRetry] = useState(0);
+      const [dbTestResult, setDbTestResult] = useState('');
+      const [dbTesting, setDbTesting] = useState(false);
+
+      const handleDbTest = async () => {
+        setDbTesting(true);
+        const lines = [];
+        try {
+          lines.push('Proje: ' + (appId || '?'));
+          if (!db) {
+            lines.push('Veritabanı: BAĞLI DEĞİL (site yerel modda çalışıyor)');
+          } else {
+            const cu = auth && auth.currentUser;
+            lines.push(
+              'Giriş: ' + (cu ? (cu.isAnonymous ? 'anonim giriş var' : 'e-posta hesabı: ' + (cu.email || '?')) : 'YOK (giriş yapılamamış)')
+            );
+            const testRef = doc(db, 'artifacts', appId, 'public', 'data', 'diagnostics', (cu && cu.uid) || 'nouser');
+            try {
+              await setDoc(testRef, { at: Date.now(), by: (currentProfile && currentProfile.displayName) || '?' });
+              lines.push('Yazma testi: BAŞARILI');
+            } catch (e1) {
+              lines.push('Yazma testi: HATA -> ' + ((e1 && (e1.code || e1.message)) || '?'));
+            }
+            try {
+              const back = await getDocFromServer(testRef);
+              lines.push('Okuma testi (sunucudan): ' + (back.exists() ? 'BAŞARILI' : 'doküman bulunamadı'));
+            } catch (e2) {
+              lines.push('Okuma testi: HATA -> ' + ((e2 && (e2.code || e2.message)) || '?'));
+            }
+            try {
+              const us = await getDocsFromServer(collection(db, 'artifacts', appId, 'public', 'data', 'users'));
+              const ps = await getDocsFromServer(collection(db, 'artifacts', appId, 'public', 'data', 'posts'));
+              lines.push('Sunucudaki üye sayısı: ' + us.size + ' | gönderi sayısı: ' + ps.size);
+              lines.push('Bu ekranda görünen üye: ' + Object.keys(allUsers).length + ' | gönderi: ' + posts.length);
+            } catch (e3) {
+              lines.push('Sunucudan liste alma: HATA -> ' + ((e3 && (e3.code || e3.message)) || '?'));
+            }
+          }
+        } catch (e) {
+          lines.push('Test hatası: ' + ((e && (e.code || e.message)) || '?'));
+        }
+        setDbTestResult(lines.join('\n'));
+        setDbTesting(false);
+      };
       const dbRetryRef = useRef(0);
       const dbRetryTimerRef = useRef(null);
       const lastDbToastRef = useRef({ at: 0, msg: '' });
@@ -1141,7 +1184,18 @@
             if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
               await signInWithCustomToken(auth, __initial_auth_token);
             } else if (!auth.currentUser) {
-              await signInAnonymously(auth);
+              let lastErr = null;
+              for (let i = 0; i < 4; i++) {
+                try {
+                  await signInAnonymously(auth);
+                  lastErr = null;
+                  break;
+                } catch (e2) {
+                  lastErr = e2;
+                  await new Promise((r) => setTimeout(r, 1500));
+                }
+              }
+              if (lastErr) throw lastErr;
             }
           } catch (e) {
             reportDbError(e);
@@ -1458,7 +1512,7 @@
           if (db && auth?.currentUser) {
             setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', targetUid), updatedUser, {
               merge: true
-            }).catch(() => {});
+            }).catch(reportDbError);
           }
           return updatedMap;
         });
@@ -1497,7 +1551,7 @@
           setDoc(
             doc(db, 'artifacts', appId, 'public', 'data', 'notifications', notifObj.id),
             notifObj
-          ).catch(() => {});
+          ).catch(reportDbError);
         }
       };
 
@@ -1509,7 +1563,7 @@
               if (db && auth?.currentUser) {
                 updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'notifications', n.id), {
                   read: true
-                }).catch(() => {});
+                }).catch(reportDbError);
               }
               return { ...n, read: true };
             }
@@ -1584,7 +1638,7 @@
             if (db && auth?.currentUser) {
               updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', p.id), {
                 views: nextViews
-              }).catch(() => {});
+              }).catch(reportDbError);
             }
             return { ...p, views: nextViews };
           });
@@ -1697,7 +1751,7 @@
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId), {
             views: increment(1),
             viewedBy: arrayUnion(user.uid)
-          }).catch(() => {});
+          }).catch(reportDbError);
         }
       };
 
@@ -1970,7 +2024,7 @@
             if (db && auth?.currentUser) {
               setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', uid), profileData, {
                 merge: true
-              }).catch(() => {});
+              }).catch(reportDbError);
             }
 
             showToast(
@@ -2175,7 +2229,7 @@
           if (db && auth?.currentUser) {
             setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', uid), profileData, {
               merge: true
-            }).catch(() => {});
+            }).catch(reportDbError);
           }
         } else if (assignSiteManager && !hasRole(existingUser, 'site_manager')) {
           const nextRoles = Array.from(
@@ -2565,7 +2619,7 @@
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'notifications', notif.id), {
             requestStatus: newStatus,
             read: true
-          }).catch(() => {});
+          }).catch(reportDbError);
         }
         if (accept) {
           sendUserNotification(requesterUid, 'dm', currentProfile.displayName + ' mesaj isteğini kabul etti.');
@@ -2607,7 +2661,7 @@
           return updated;
         });
         if (db && auth?.currentUser) {
-          addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'dms'), dmObj).catch(() => {});
+          addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'dms'), dmObj).catch(reportDbError);
         }
         {
           const recvAccepted = Array.isArray(targetProf?.dmAccepted) ? targetProf.dmAccepted : [];
@@ -2702,7 +2756,7 @@
           return updated;
         });
         if (db && auth?.currentUser) {
-          addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'dms'), dmObj).catch(() => {});
+          addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'dms'), dmObj).catch(reportDbError);
         }
         const recvAccepted = Array.isArray(targetProf?.dmAccepted) ? targetProf.dmAccepted : [];
         const recvFollowsMe = Array.isArray(targetProf?.following) ? targetProf.following.includes(user.uid) : false;
@@ -2826,7 +2880,7 @@
           return updated;
         });
         if (db && auth?.currentUser) {
-          addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'events'), evObj).catch(() => {});
+          addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'events'), evObj).catch(reportDbError);
         }
         setEventTitleInput('');
         setEventDescInput('');
@@ -2842,7 +2896,7 @@
           return updated;
         });
         if (db && auth?.currentUser) {
-          deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'events', evId)).catch(() => {});
+          deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'events', evId)).catch(reportDbError);
         }
       };
 
@@ -2862,7 +2916,7 @@
         if (db && auth?.currentUser) {
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'events', ev.id), {
             participants: nextParticipants
-          }).catch(() => {});
+          }).catch(reportDbError);
         }
 
         if (ev.rewardType === 'points' && !isSiteManager) {
@@ -3252,7 +3306,7 @@
             writeLocalStore(STORAGE_KEYS.POSTS, updated);
             return updated;
           });
-          deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId)).catch(() => {});
+          deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId)).catch(reportDbError);
           showToast(
             err && err.code === 'permission-denied'
               ? 'Gönderi kaydedilemedi: Firestore izni yok.'
@@ -3274,11 +3328,11 @@
           return updated;
         });
         if (db && auth?.currentUser) {
-          deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId)).catch(() => {});
+          deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId)).catch(reportDbError);
           const delPost = postsRef.current.find((x) => x.id === postId);
           const delKey = (delPost && delPost.mediaKey) || postId;
           for (let ci = 0; ci < ((delPost && delPost.mediaChunks) || 0); ci++) {
-            deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'post_media', delKey + '_' + ci)).catch(() => {});
+            deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'post_media', delKey + '_' + ci)).catch(reportDbError);
           }
         }
         showToast('Gönderi silindi.');
@@ -3294,7 +3348,7 @@
         if (db && auth?.currentUser) {
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', post.id), {
             isPinned: nextPinned
-          }).catch(() => {});
+          }).catch(reportDbError);
         }
         showToast(nextPinned ? 'Gönderi en üste sabitlendi.' : 'Gönderi sabiti kaldırıldı.');
       };
@@ -3460,7 +3514,7 @@
             doc(db, 'artifacts', appId, 'public', 'data', 'config', 'livechat_settings'),
             updated,
             { merge: true }
-          ).catch(() => {});
+          ).catch(reportDbError);
         }
       };
       const handlePinChatMessage = (msg) => {
@@ -3489,7 +3543,7 @@
           return updated;
         });
         if (db && auth?.currentUser) {
-          deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'livechat', msgId)).catch(() => {});
+          deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'livechat', msgId)).catch(reportDbError);
         }
       };
 
@@ -3870,7 +3924,7 @@
           setDoc(
             doc(db, 'artifacts', appId, 'public', 'data', 'custom_emotes', emoteObj.id),
             emoteObj
-          ).catch(() => {});
+          ).catch(reportDbError);
         }
 
         setNewEmoteCodeInput('');
@@ -5551,7 +5605,7 @@
                                   ),
                                   updated,
                                   { merge: true }
-                                ).catch(() => {});
+                                ).catch(reportDbError);
                               }
                             }}
                             className={`px-3 py-1 rounded-full font-bold border transition ${
@@ -6158,6 +6212,23 @@
 
                   {settingsSection === 'general' && (
                     <div className="space-y-4">
+                      <div className="p-4 rounded-2xl bg-[#16181c] border border-[#2f3336] space-y-2.5">
+                        <h3 className="font-extrabold text-sm text-white">Bağlantı Testi</h3>
+                        <p className="text-xs text-[#71767b] leading-relaxed">
+                          Veritabanına bağlanıp bağlanamadığını ve gönderilerin sunucuya gidip gitmediğini kontrol eder.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleDbTest}
+                          disabled={dbTesting}
+                          className="w-full py-2 rounded-full bg-white text-black font-extrabold text-xs disabled:opacity-60"
+                        >
+                          {dbTesting ? 'Test ediliyor...' : 'Bağlantıyı Test Et'}
+                        </button>
+                        {dbTestResult && (
+                          <pre className="text-[11px] text-[#e7e9ea] bg-black border border-[#2f3336] rounded-xl p-3 whitespace-pre-wrap break-words">{dbTestResult}</pre>
+                        )}
+                      </div>
                       <div className="p-4 rounded-2xl bg-[#16181c] border border-[#1d9bf0]/40 space-y-2.5">
                         <div className="flex items-center justify-between gap-2">
                           <h3 className="font-extrabold text-sm text-white flex items-center gap-2">
