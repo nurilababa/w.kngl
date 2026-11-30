@@ -148,11 +148,13 @@
     let app = null;
     let auth = null;
     let db = null;
+    let firebaseConfigUsed = null;
     try {
       const firebaseConfig =
         typeof __firebase_config !== 'undefined' && __firebase_config
           ? JSON.parse(__firebase_config)
           : DEFAULT_FIREBASE_CONFIG;
+      firebaseConfigUsed = firebaseConfig;
       app = initializeApp(firebaseConfig);
       auth = getAuth(app);
       try {
@@ -652,19 +654,59 @@
     const MAX_INLINE_IMAGE = 850000;
     const mediaCache = new Map();
 
+    // Video parçaları için AYRI bir Firebase bağlantısı: büyük video trafiği
+    // gönderi/mesaj/silme gibi canlı verileri yavaşlatmasın.
+    let mediaDbHolder = null;
+    let mediaReadyPromise = null;
+    function ensureMediaDb() {
+      if (mediaReadyPromise) return mediaReadyPromise;
+      mediaReadyPromise = (async () => {
+        try {
+          if (!firebaseConfigUsed) return db;
+          const mApp = initializeApp(firebaseConfigUsed, 'media');
+          const mAuth = getAuth(mApp);
+          try {
+            mediaDbHolder = initializeFirestore(mApp, { experimentalAutoDetectLongPolling: true });
+          } catch (e1) {
+            mediaDbHolder = getFirestore(mApp);
+          }
+          try {
+            await signInAnonymously(mAuth);
+          } catch (e2) {}
+          return mediaDbHolder;
+        } catch (e) {
+          return db;
+        }
+      })();
+      return mediaReadyPromise;
+    }
+
     async function uploadMediaChunks(postId, dataUrl) {
+      const mdb = await ensureMediaDb();
       const total = Math.ceil(dataUrl.length / MEDIA_CHUNK_SIZE);
-      await Promise.all(
-        Array.from({ length: total }, (_, i) =>
-          setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'post_media', postId + '_' + i), {
+      let next = 0;
+      const worker = async () => {
+        while (next < total) {
+          const i = next++;
+          await setDoc(doc(mdb, 'artifacts', appId, 'public', 'data', 'post_media', postId + '_' + i), {
             postId,
             index: i,
             total,
             data: dataUrl.slice(i * MEDIA_CHUNK_SIZE, (i + 1) * MEDIA_CHUNK_SIZE)
-          })
-        )
-      );
+          });
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
       return total;
+    }
+
+    async function deleteMediaChunks(postKey, count) {
+      try {
+        const mdb = await ensureMediaDb();
+        for (let ci = 0; ci < count; ci++) {
+          deleteDoc(doc(mdb, 'artifacts', appId, 'public', 'data', 'post_media', postKey + '_' + ci)).catch(() => {});
+        }
+      } catch (e) {}
     }
 
     function generateVideoPoster(dataUrl) {
@@ -719,49 +761,50 @@
       return pr;
     }
 
+    const chunkPartsCache = new Map();
     async function loadMediaFromChunksRaw(postId, total) {
-      const snaps = await Promise.all(
-        Array.from({ length: total }, (_, i) =>
-          getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'post_media', postId + '_' + i))
-        )
-      );
-      const parts = snaps.map((s) => (s.exists() ? s.data().data : null));
+      const mdb = await ensureMediaDb();
+      const parts = chunkPartsCache.get(postId) || new Array(total).fill(null);
+      chunkPartsCache.set(postId, parts);
+      const missing = [];
+      for (let i = 0; i < total; i++) if (typeof parts[i] !== 'string') missing.push(i);
+      let k = 0;
+      const worker = async () => {
+        while (k < missing.length) {
+          const i = missing[k++];
+          const snap = await getDoc(doc(mdb, 'artifacts', appId, 'public', 'data', 'post_media', postId + '_' + i));
+          if (snap.exists()) parts[i] = snap.data().data;
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
       if (parts.some((p) => typeof p !== 'string')) throw new Error('video-parcasi-eksik');
       const res = await fetch(parts.join(''));
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       mediaCache.set(postId, url);
+      chunkPartsCache.delete(postId);
       return url;
     }
 
-    function ChunkedVideo({ postId, total, poster }) {
+    function ChunkedVideo({ postId, total, poster, ready = true, createdAt = 0 }) {
       const [src, setSrc] = React.useState(mediaCache.get(postId) || null);
       const [failed, setFailed] = React.useState(false);
+      const [errCode, setErrCode] = React.useState('');
       const [tryNo, setTryNo] = React.useState(0);
+      const [, forceTick] = React.useState(0);
       const boxRef = React.useRef(null);
-      const [visible, setVisible] = React.useState(true);
+
+      // Yükleme henüz bitmediyse (paylaşan kişi yüklüyor) sadece bekle
+      React.useEffect(() => {
+        if (ready || src) return;
+        const t = setInterval(() => forceTick((n) => n + 1), 5000);
+        return () => clearInterval(t);
+      }, [ready, src]);
+
+      const stale = !ready && !src && createdAt && Date.now() - createdAt > 4 * 60 * 1000;
 
       React.useEffect(() => {
-        if (visible || !boxRef.current) return;
-        if (typeof IntersectionObserver === 'undefined') {
-          setVisible(true);
-          return;
-        }
-        const obs = new IntersectionObserver(
-          (entries) => {
-            if (entries.some((en) => en.isIntersecting)) {
-              setVisible(true);
-              obs.disconnect();
-            }
-          },
-          { rootMargin: '400px' }
-        );
-        obs.observe(boxRef.current);
-        return () => obs.disconnect();
-      }, [visible]);
-
-      React.useEffect(() => {
-        if (!visible || src) return;
+        if (!ready || src) return;
         let cancelled = false;
         let timer = null;
         loadMediaFromChunks(postId, total)
@@ -771,10 +814,11 @@
               setFailed(false);
             }
           })
-          .catch(() => {
+          .catch((e) => {
             if (cancelled) return;
-            if (tryNo < 60) {
-              timer = setTimeout(() => setTryNo((n) => n + 1), 1000);
+            setErrCode((e && (e.code || e.message)) || '');
+            if (tryNo < 3) {
+              timer = setTimeout(() => setTryNo((n) => n + 1), 2000 * (tryNo + 1));
             } else {
               setFailed(true);
             }
@@ -783,42 +827,47 @@
           cancelled = true;
           if (timer) clearTimeout(timer);
         };
-      }, [visible, tryNo, src, postId, total]);
+      }, [ready, tryNo, src, postId, total]);
 
       if (src) {
         return <video src={src} poster={poster || undefined} controls playsInline preload="metadata" className="w-full max-h-96 object-contain bg-black" />;
       }
-      if (poster && !failed) {
+
+      if (stale || failed) {
         return (
           <div ref={boxRef} className="relative">
-            <img src={poster} alt="" className="w-full max-h-96 object-contain bg-black" />
-            <div className="absolute inset-0 flex items-center justify-center bg-black/25">
-              <div className="w-9 h-9 rounded-full border-2 border-white/80 border-t-transparent animate-spin" />
+            {poster && <img src={poster} alt="" className="w-full max-h-96 object-contain bg-black opacity-40" />}
+            <div className={(poster ? 'absolute inset-0 ' : 'min-h-[140px] ') + 'flex flex-col items-center justify-center gap-2 p-6 text-center'}>
+              <p className="text-[11px] text-red-400">
+                {stale ? 'Video yüklemesi yarıda kalmış. Gönderiyi silip tekrar paylaş.' : 'Video yüklenemedi.' + (errCode ? ' (' + errCode + ')' : '')}
+              </p>
+              {!stale && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFailed(false);
+                    setTryNo(0);
+                  }}
+                  className="px-3 py-1.5 rounded-full bg-[#1d9bf0] text-white text-xs font-extrabold"
+                >
+                  Tekrar dene
+                </button>
+              )}
             </div>
           </div>
         );
       }
+
       return (
-        <div ref={boxRef} className="p-8 flex flex-col items-center justify-center gap-2 text-center min-h-[140px]">
-          {failed ? (
-            <>
-              <p className="text-[11px] text-red-400">Video yüklenemedi.</p>
-              <button
-                type="button"
-                onClick={() => {
-                  setFailed(false);
-                  setTryNo(0);
-                }}
-                className="px-3 py-1.5 rounded-full bg-[#1d9bf0] text-white text-xs font-extrabold"
-              >
-                Tekrar dene
-              </button>
-            </>
+        <div ref={boxRef} className="relative">
+          {poster ? (
+            <img src={poster} alt="" className="w-full max-h-96 object-contain bg-black" />
           ) : (
-            <>
-              <div className="w-6 h-6 rounded-full border-2 border-[#1d9bf0] border-t-transparent animate-spin" />
-            </>
+            <div className="min-h-[140px] bg-black" />
           )}
+          <div className="absolute inset-0 flex items-center justify-center bg-black/25">
+            <div className="w-9 h-9 rounded-full border-2 border-white/80 border-t-transparent animate-spin" />
+          </div>
         </div>
       );
     }
@@ -1035,6 +1084,18 @@
       const [showEmojiBar, setShowEmojiBar] = useState(false);
       const [publishingPost, setPublishingPost] = useState(false);
       const newPostPosterRef = useRef(null);
+      const uploadingVideosRef = useRef(0);
+      useEffect(() => {
+        const warn = (e) => {
+          if (uploadingVideosRef.current > 0) {
+            e.preventDefault();
+            e.returnValue = 'Video hâlâ yükleniyor. Çıkarsan gönderin eksik kalır.';
+            return e.returnValue;
+          }
+        };
+        window.addEventListener('beforeunload', warn);
+        return () => window.removeEventListener('beforeunload', warn);
+      }, []);
       const [postActionTarget, setPostActionTarget] = useState(null);
       const [postActionMode, setPostActionMode] = useState('menu');
       const [postShareSearch, setPostShareSearch] = useState('');
@@ -1796,9 +1857,9 @@
       useEffect(() => {
         if (!db || !auth?.currentUser) return;
         const list = [...posts]
-          .filter((p) => p.mediaType === 'video' && p.mediaChunks && !mediaCache.has(p.mediaKey || p.id))
+          .filter((p) => p.mediaType === 'video' && p.mediaChunks && p.mediaReady !== false && !mediaCache.has(p.mediaKey || p.id))
           .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-          .slice(0, 12);
+          .slice(0, 6);
         if (list.length === 0) return;
         let cancelled = false;
         let idx = 0;
@@ -3266,6 +3327,7 @@
           mediaType: newPostMediaType,
           mediaChunks,
           poster: posterImg,
+          mediaReady: !chunkedVideo,
           likes: [],
           reposts: [],
           replies: [],
@@ -3317,7 +3379,15 @@
         // Arka planda kaydet (bekletmez)
         setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId), postObj).catch(failPost);
         if (chunkedVideo) {
-          uploadMediaChunks(postId, cleanMedia).catch(failPost);
+          uploadingVideosRef.current += 1;
+          uploadMediaChunks(postId, cleanMedia)
+            .then(() =>
+              updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId), { mediaReady: true })
+            )
+            .catch(failPost)
+            .finally(() => {
+              uploadingVideosRef.current = Math.max(0, uploadingVideosRef.current - 1);
+            });
         }
       };
 
@@ -3331,9 +3401,7 @@
           deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId)).catch(reportDbError);
           const delPost = postsRef.current.find((x) => x.id === postId);
           const delKey = (delPost && delPost.mediaKey) || postId;
-          for (let ci = 0; ci < ((delPost && delPost.mediaChunks) || 0); ci++) {
-            deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'post_media', delKey + '_' + ci)).catch(reportDbError);
-          }
+          if (delPost && delPost.mediaChunks) deleteMediaChunks(delKey, delPost.mediaChunks);
         }
         showToast('Gönderi silindi.');
       };
@@ -3391,6 +3459,23 @@
             showToast('İşlem kaydedilemedi. İnternetini kontrol et.');
           });
         }
+      };
+
+      const handleDeleteReply = (postId, replyId) => {
+        const target = postsRef.current.find((p) => p.id === postId);
+        if (!target) return;
+        const nextReplies = (target.replies || []).filter((r) => r.id !== replyId);
+        setPosts((prev) => {
+          const updated = prev.map((p) => (p.id === postId ? { ...p, replies: nextReplies } : p));
+          writeLocalStore(STORAGE_KEYS.POSTS, updated);
+          return updated;
+        });
+        if (db && auth?.currentUser) {
+          updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId), {
+            replies: nextReplies
+          }).catch(reportDbError);
+        }
+        showToast('Yorum silindi.');
       };
 
       const handleSendReply = (e) => {
@@ -6974,7 +7059,7 @@
                                   <div className="mt-3 rounded-2xl overflow-hidden border border-[#2f3336] bg-black">
                                     {post.mediaType === 'video' ? (
                                       post.mediaChunks ? (
-                                        <ChunkedVideo postId={post.mediaKey || post.id} total={post.mediaChunks} poster={post.poster} />
+                                        <ChunkedVideo postId={post.mediaKey || post.id} total={post.mediaChunks} poster={post.poster} ready={post.mediaReady !== false} createdAt={post.createdAt} />
                                       ) : (
                                         <video src={post.image} controls className="w-full max-h-96 object-contain" />
                                       )
@@ -8246,10 +8331,20 @@
                             rep.authorColor,
                             'w-7 h-7 text-[10px]'
                           )}
-                          <div>
+                          <div className="min-w-0 flex-1">
                             <span className="font-bold text-white">{rep.authorName}</span>
-                            <p className="text-[#e7e9ea] mt-0.5">{renderFormattedText(rep.text)}</p>
+                            <p className="text-[#e7e9ea] mt-0.5 break-words">{renderFormattedText(rep.text)}</p>
                           </div>
+                          {user && (rep.authorUid === user.uid || activeReplyingPost.authorUid === user.uid || isStaff) && (
+                            <button
+                              type="button"
+                              title="Yorumu sil"
+                              onClick={() => handleDeleteReply(activeReplyingPost.id, rep.id)}
+                              className="p-1 rounded-full text-[#71767b] hover:text-red-400 hover:bg-red-500/10 shrink-0 self-start"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>
