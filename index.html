@@ -105,6 +105,9 @@
       Camera,
       Radio,
       Send,
+      MoreHorizontal,
+      Download,
+      Share2,
       BookOpen,
       Compass,
       Gavel,
@@ -200,6 +203,19 @@
       const urlPattern =
         /(https?:\/\/[^\s]+|www\.[^\s]+|\b[a-zA-Z0-9-]+\.(com|net|org|tr|io|gg|xyz|tv|me|co|app|dev|site|online|club|info|biz|edu|gov)\b)/i;
       return urlPattern.test(text);
+    }
+
+    // Canlı sohbet için daha sıkı link kontrolü (yazıp gizlenen linkleri de yakalar)
+    function containsLinkStrict(text) {
+      if (!text) return false;
+      let t = String(text).toLowerCase();
+      t = t
+        .replace(/\[\s*\.\s*\]|\(\s*\.\s*\)|\{\s*\.\s*\}/g, '.')
+        .replace(/\s*[\(\[]?\s*(nokta|dot)\s*[\)\]]?\s*/g, '.')
+        .replace(/([a-z0-9])\s*\.\s*([a-z])/g, '$1.$2')
+        .replace(/h\s*t\s*t\s*p\s*s?\s*:\s*\/\s*\//g, 'http://');
+      if (containsExternalLink(t)) return true;
+      return /(https?:|www\.|\b[a-z0-9-]+\.(ly|to|ru|de|uk|fm|cc|ws|link|store|shop|live|page|ink|win|cloud|click|pro|one|tk|ml|ga|cf|gq|vip|fun|top|ai|gl|is)\b|discord\.gg|t\.me\/|bit\.ly)/i.test(t);
     }
 
     function readLocalStore(key, fallback) {
@@ -638,19 +654,29 @@
 
     async function uploadMediaChunks(postId, dataUrl) {
       const total = Math.ceil(dataUrl.length / MEDIA_CHUNK_SIZE);
-      for (let i = 0; i < total; i++) {
-        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'post_media', postId + '_' + i), {
-          postId,
-          index: i,
-          total,
-          data: dataUrl.slice(i * MEDIA_CHUNK_SIZE, (i + 1) * MEDIA_CHUNK_SIZE)
-        });
-      }
+      await Promise.all(
+        Array.from({ length: total }, (_, i) =>
+          setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'post_media', postId + '_' + i), {
+            postId,
+            index: i,
+            total,
+            data: dataUrl.slice(i * MEDIA_CHUNK_SIZE, (i + 1) * MEDIA_CHUNK_SIZE)
+          })
+        )
+      );
       return total;
     }
 
-    async function loadMediaFromChunks(postId, total) {
-      if (mediaCache.has(postId)) return mediaCache.get(postId);
+    const mediaLoading = new Map();
+    function loadMediaFromChunks(postId, total) {
+      if (mediaCache.has(postId)) return Promise.resolve(mediaCache.get(postId));
+      if (mediaLoading.has(postId)) return mediaLoading.get(postId);
+      const pr = loadMediaFromChunksRaw(postId, total).finally(() => mediaLoading.delete(postId));
+      mediaLoading.set(postId, pr);
+      return pr;
+    }
+
+    async function loadMediaFromChunksRaw(postId, total) {
       const snaps = await Promise.all(
         Array.from({ length: total }, (_, i) =>
           getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'post_media', postId + '_' + i))
@@ -667,31 +693,79 @@
 
     function ChunkedVideo({ postId, total }) {
       const [src, setSrc] = React.useState(mediaCache.get(postId) || null);
-      const [state, setState] = React.useState(mediaCache.get(postId) ? 'ready' : 'idle');
-      const startLoad = () => {
-        setState('loading');
+      const [failed, setFailed] = React.useState(false);
+      const [tryNo, setTryNo] = React.useState(0);
+      const boxRef = React.useRef(null);
+      const [visible, setVisible] = React.useState(true);
+
+      React.useEffect(() => {
+        if (visible || !boxRef.current) return;
+        if (typeof IntersectionObserver === 'undefined') {
+          setVisible(true);
+          return;
+        }
+        const obs = new IntersectionObserver(
+          (entries) => {
+            if (entries.some((en) => en.isIntersecting)) {
+              setVisible(true);
+              obs.disconnect();
+            }
+          },
+          { rootMargin: '400px' }
+        );
+        obs.observe(boxRef.current);
+        return () => obs.disconnect();
+      }, [visible]);
+
+      React.useEffect(() => {
+        if (!visible || src) return;
+        let cancelled = false;
+        let timer = null;
         loadMediaFromChunks(postId, total)
           .then((url) => {
-            setSrc(url);
-            setState('ready');
+            if (!cancelled) {
+              setSrc(url);
+              setFailed(false);
+            }
           })
-          .catch(() => setState('error'));
-      };
-      if (state === 'ready' && src) {
-        return <video src={src} controls playsInline autoPlay className="w-full max-h-96 object-contain" />;
+          .catch(() => {
+            if (cancelled) return;
+            if (tryNo < 60) {
+              timer = setTimeout(() => setTryNo((n) => n + 1), 1000);
+            } else {
+              setFailed(true);
+            }
+          });
+        return () => {
+          cancelled = true;
+          if (timer) clearTimeout(timer);
+        };
+      }, [visible, tryNo, src, postId, total]);
+
+      if (src) {
+        return <video src={src} controls playsInline preload="metadata" className="w-full max-h-96 object-contain bg-black" />;
       }
       return (
-        <div className="p-6 flex flex-col items-center justify-center gap-2 text-center">
-          <button
-            type="button"
-            onClick={startLoad}
-            disabled={state === 'loading'}
-            className="px-4 py-2 rounded-full bg-[#1d9bf0] hover:bg-[#1a8cd8] text-white text-xs font-extrabold flex items-center gap-2 disabled:opacity-60"
-          >
-            <Video className="w-4 h-4" />
-            <span>{state === 'loading' ? 'Video yükleniyor...' : state === 'error' ? 'Tekrar dene' : 'Videoyu oynat'}</span>
-          </button>
-          {state === 'error' && <p className="text-[11px] text-red-400">Video yüklenemedi.</p>}
+        <div ref={boxRef} className="p-8 flex flex-col items-center justify-center gap-2 text-center min-h-[140px]">
+          {failed ? (
+            <>
+              <p className="text-[11px] text-red-400">Video yüklenemedi.</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setFailed(false);
+                  setTryNo(0);
+                }}
+                className="px-3 py-1.5 rounded-full bg-[#1d9bf0] text-white text-xs font-extrabold"
+              >
+                Tekrar dene
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="w-6 h-6 rounded-full border-2 border-[#1d9bf0] border-t-transparent animate-spin" />
+            </>
+          )}
         </div>
       );
     }
@@ -841,6 +915,9 @@
       const [showMediaUrlInput, setShowMediaUrlInput] = useState(false);
       const [showEmojiBar, setShowEmojiBar] = useState(false);
       const [publishingPost, setPublishingPost] = useState(false);
+      const [postActionTarget, setPostActionTarget] = useState(null);
+      const [postActionMode, setPostActionMode] = useState('menu');
+      const [postShareSearch, setPostShareSearch] = useState('');
 
       const [chatInput, setChatInput] = useState('');
       const [showChatEmojis, setShowChatEmojis] = useState(false);
@@ -1571,6 +1648,31 @@
           observer.disconnect();
         };
       }, [activeNav, visiblePosts.length, user?.uid]);
+
+      // Videoları kaydırmadan ÖNCE arka planda hazırla (Twitter gibi)
+      useEffect(() => {
+        if (!db || !auth?.currentUser) return;
+        const list = [...posts]
+          .filter((p) => p.mediaType === 'video' && p.mediaChunks && !mediaCache.has(p.mediaKey || p.id))
+          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+          .slice(0, 12);
+        if (list.length === 0) return;
+        let cancelled = false;
+        let idx = 0;
+        const worker = async () => {
+          while (!cancelled && idx < list.length) {
+            const p = list[idx++];
+            try {
+              await loadMediaFromChunks(p.mediaKey || p.id, p.mediaChunks);
+            } catch (err) {}
+          }
+        };
+        worker();
+        worker();
+        return () => {
+          cancelled = true;
+        };
+      }, [posts.length]);
 
       const pointsLeaderboard = useMemo(() => {
         return Object.values(allUsers)
@@ -2445,6 +2547,97 @@
         setDmInputText('');
       };
 
+      const handleDownloadPostMedia = async (post) => {
+        if (!post || (!post.image && !post.mediaChunks)) {
+          showToast('Bu gönderide indirilecek fotoğraf veya video yok.');
+          return;
+        }
+        try {
+          let href = post.image;
+          if (post.mediaChunks) {
+            showToast('Video hazırlanıyor...');
+            href = await loadMediaFromChunks(post.mediaKey || post.id, post.mediaChunks);
+          }
+          const blob = await (await fetch(href)).blob();
+          const ext = ((blob.type || '').split('/')[1] || 'bin')
+            .split(';')[0]
+            .replace('quicktime', 'mov')
+            .replace('jpeg', 'jpg');
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'wkngl_' + (post.id || 'gonderi') + '.' + ext;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+          showToast('İndirme başladı.');
+        } catch (err) {
+          if (post.image && /^https?:/i.test(post.image)) {
+            window.open(post.image, '_blank');
+          } else {
+            showToast('İndirilemedi. İnternetini kontrol edip tekrar dene.');
+          }
+        }
+      };
+
+      const handleSharePostToUser = (post, targetUid) => {
+        if (!user || !currentProfile || !post || !targetUid) return;
+        const targetProf = allUsers[targetUid];
+        const myFollowing = Array.isArray(currentProfile?.following) ? currentProfile.following : [];
+        const myAccepted = Array.isArray(currentProfile?.dmAccepted) ? currentProfile.dmAccepted : [];
+        if ((Array.isArray(targetProf?.dmBlocked) ? targetProf.dmBlocked : []).includes(user.uid)) {
+          showToast('Bu kullanıcı mesaj isteğini reddetti, ona gönderemezsin.');
+          return;
+        }
+        if (!myFollowing.includes(targetUid) && !myAccepted.includes(targetUid)) {
+          showToast('Sadece takip ettiğin kişilere paylaşabilirsin.');
+          return;
+        }
+        if (!canPostLinks && containsExternalLink(post.content || '')) {
+          showToast('Link içeren gönderiyi paylaşma yetkin yok.');
+          return;
+        }
+        const kind = post.mediaType === 'video' ? ' 🎬 (videolu gönderi)' : post.image ? ' 🖼️ (fotoğraflı gönderi)' : '';
+        const body = '📎 Sana bir gönderi paylaştı:\n' + (post.authorName || 'Üye') + ' ' + (post.authorHandle || '') + kind + '\n' + (post.content ? '"' + String(post.content).slice(0, 300) + '"' : '');
+        const dmObj = {
+          id: 'dm_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
+          senderUid: user.uid,
+          receiverUid: targetUid,
+          text: body,
+          createdAt: Date.now()
+        };
+        setDirectMessages((prev) => {
+          const updated = [...prev, dmObj];
+          writeLocalStore(STORAGE_KEYS.DMS, updated);
+          return updated;
+        });
+        if (db && auth?.currentUser) {
+          addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'dms'), dmObj).catch(() => {});
+        }
+        const recvAccepted = Array.isArray(targetProf?.dmAccepted) ? targetProf.dmAccepted : [];
+        const recvFollowsMe = Array.isArray(targetProf?.following) ? targetProf.following.includes(user.uid) : false;
+        if (!recvAccepted.includes(user.uid) && !recvFollowsMe) {
+          const alreadyRequested = notifications.some(
+            (n) => n.targetUid === targetUid && n.senderUid === user.uid && n.type === 'dm_request'
+          );
+          if (!alreadyRequested) {
+            sendUserNotification(
+              targetUid,
+              'dm_request',
+              currentProfile.displayName + ' sana bir gönderi paylaşmak istiyor.',
+              { requesterUid: user.uid, requestStatus: 'pending' }
+            );
+          }
+        } else {
+          sendUserNotification(targetUid, 'dm', currentProfile.displayName + ' sana bir gönderi paylaştı.');
+        }
+        showToast((targetProf?.displayName || 'Kullanıcı') + ' kişisine gönderildi.');
+        setPostActionTarget(null);
+        setPostActionMode('menu');
+        setPostShareSearch('');
+      };
+
       const handlePurchaseSubscription = () => {
         if (!user || !currentProfile) return;
         if (isSiteManager) {
@@ -2903,57 +3096,73 @@
 
         const online = !!(db && auth?.currentUser);
         const postId = 'post_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6);
-        setPublishingPost(true);
-        try {
-          let mediaChunks = 0;
-          if (isVideo && online) {
-            showToast('Video yükleniyor, lütfen sayfayı kapatma...');
-            mediaChunks = await uploadMediaChunks(postId, cleanMedia);
-          }
-          const postObj = {
-            id: postId,
-            mediaKey: postId,
-            authorUid: user.uid,
-            authorName: currentProfile.displayName,
-            authorHandle: currentProfile.handle,
-            authorColor: currentProfile.avatarColor || 'blue',
-            authorRole: currentProfile.role || 'member',
-            content: cleanText,
-            image: isVideo && online ? '' : cleanMedia,
-            mediaType: newPostMediaType,
-            mediaChunks,
-            likes: [],
-            reposts: [],
-            replies: [],
-            views: 0,
-            viewedBy: [],
-            isPinned: false,
-            createdAt: Date.now()
-          };
-          if (online) {
-            await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId), postObj);
-          }
+        const chunkedVideo = isVideo && online;
+        const mediaChunks = chunkedVideo ? Math.ceil(cleanMedia.length / MEDIA_CHUNK_SIZE) : 0;
+
+        const postObj = {
+          id: postId,
+          mediaKey: postId,
+          authorUid: user.uid,
+          authorName: currentProfile.displayName,
+          authorHandle: currentProfile.handle,
+          authorColor: currentProfile.avatarColor || 'blue',
+          authorRole: currentProfile.role || 'member',
+          content: cleanText,
+          image: chunkedVideo ? '' : cleanMedia,
+          mediaType: newPostMediaType,
+          mediaChunks,
+          likes: [],
+          reposts: [],
+          replies: [],
+          views: 0,
+          viewedBy: [],
+          isPinned: false,
+          createdAt: Date.now()
+        };
+
+        // Paylaşan kişi videoyu hemen görsün (internetten tekrar indirmeye gerek yok)
+        if (chunkedVideo) {
+          try {
+            const localBlob = await (await fetch(cleanMedia)).blob();
+            mediaCache.set(postId, URL.createObjectURL(localBlob));
+          } catch (err) {}
+        }
+
+        // Gönderiyi hemen göster, formu hemen temizle
+        setPosts((prev) => {
+          const updated = [postObj, ...prev.filter((p) => p.id !== postId)];
+          writeLocalStore(STORAGE_KEYS.POSTS, updated);
+          return updated;
+        });
+        setNewPostText('');
+        setNewPostMedia('');
+        setNewPostMediaType('image');
+        setShowMediaUrlInput(false);
+        setShowEmojiBar(false);
+        setFeedTab('latest');
+        showToast('Gönderin paylaşıldı!');
+
+        if (!online) return;
+
+        const failPost = (err) => {
+          reportDbError(err);
           setPosts((prev) => {
-            const updated = [postObj, ...prev.filter((p) => p.id !== postId)];
+            const updated = prev.filter((p) => p.id !== postId);
             writeLocalStore(STORAGE_KEYS.POSTS, updated);
             return updated;
           });
-          setNewPostText('');
-          setNewPostMedia('');
-          setNewPostMediaType('image');
-          setShowMediaUrlInput(false);
-          setShowEmojiBar(false);
-          showToast('Gönderin paylaşıldı!');
-          setFeedTab('latest');
-        } catch (err) {
-          reportDbError(err);
+          deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId)).catch(() => {});
           showToast(
             err && err.code === 'permission-denied'
               ? 'Gönderi kaydedilemedi: Firestore izni yok.'
               : 'Gönderi kaydedilemedi. İnternetini ve dosya boyutunu kontrol et.'
           );
-        } finally {
-          setPublishingPost(false);
+        };
+
+        // Arka planda kaydet (bekletmez)
+        setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId), postObj).catch(failPost);
+        if (chunkedVideo) {
+          uploadMediaChunks(postId, cleanMedia).catch(failPost);
         }
       };
 
@@ -3079,8 +3288,9 @@
         if (!user || !currentProfile || !chatInput.trim()) return;
         const cleanMsg = chatInput.trim();
 
-        if (!canPostLinks && containsExternalLink(cleanMsg)) {
-          showToast('Link atmanız yasaktır ve atmanız için yetkiniz yoktur.');
+        // Canlı sohbet: rolü olmayanlar ve sadece GOAT olanlar link atamaz
+        if (!canPostLinks && containsLinkStrict(cleanMsg)) {
+          showToast('Canlı sohbette link atmak yasaktır. Sadece Mod, Yetkili, Yönetici, Site Yöneticisi ve VIP link atabilir.');
           return;
         }
 
@@ -3915,6 +4125,114 @@
 
       return (
         <div className="min-h-screen w-full overflow-x-hidden bg-black text-[#e7e9ea] flex justify-center selection:bg-[#1d9bf0]/30">
+          {postActionTarget && (
+            <div
+              className="fixed inset-0 z-[60] bg-black/70 flex items-center justify-center p-4"
+              onClick={() => {
+                setPostActionTarget(null);
+                setPostActionMode('menu');
+              }}
+            >
+              <div
+                className="w-full max-w-sm bg-[#16181c] border border-[#2f3336] rounded-2xl shadow-2xl overflow-hidden"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between px-4 py-3 border-b border-[#2f3336]">
+                  <span className="font-extrabold text-sm text-white">
+                    {postActionMode === 'share' ? 'Birisine Paylaş' : 'Gönderi'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPostActionTarget(null);
+                      setPostActionMode('menu');
+                    }}
+                    className="p-1 rounded-full hover:bg-[#2f3336] text-[#71767b] hover:text-white"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {postActionMode === 'menu' && (
+                  <div className="p-2">
+                    <button
+                      type="button"
+                      onClick={() => setPostActionMode('share')}
+                      className="w-full flex items-center gap-3 px-3 py-3 rounded-xl hover:bg-[#1d1f23] text-left text-sm font-bold text-white"
+                    >
+                      <Share2 className="w-5 h-5 text-[#1d9bf0]" />
+                      <span>Birisine Paylaş</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const t = postActionTarget;
+                        setPostActionTarget(null);
+                        handleDownloadPostMedia(t);
+                      }}
+                      className="w-full flex items-center gap-3 px-3 py-3 rounded-xl hover:bg-[#1d1f23] text-left text-sm font-bold text-white"
+                    >
+                      <Download className="w-5 h-5 text-emerald-400" />
+                      <span>İndir</span>
+                    </button>
+                  </div>
+                )}
+
+                {postActionMode === 'share' && (
+                  <div className="p-3 space-y-2">
+                    <input
+                      type="text"
+                      value={postShareSearch}
+                      onChange={(e) => setPostShareSearch(e.target.value)}
+                      placeholder="Kişi ara..."
+                      className="w-full bg-black border border-[#2f3336] focus:border-[#1d9bf0] rounded-full py-2 px-4 text-sm text-white placeholder-[#71767b] outline-none"
+                    />
+                    <div className="max-h-64 overflow-y-auto space-y-1">
+                      {(() => {
+                        const q = postShareSearch.trim().toLowerCase().replace(/^@/, '');
+                        const myF = Array.isArray(currentProfile?.following) ? currentProfile.following : [];
+                        const myA = Array.isArray(currentProfile?.dmAccepted) ? currentProfile.dmAccepted : [];
+                        const list = Object.values(allUsers).filter(
+                          (u) =>
+                            u &&
+                            u.uid &&
+                            u.uid !== user?.uid &&
+                            (myF.includes(u.uid) || myA.includes(u.uid)) &&
+                            !(Array.isArray(u.dmBlocked) ? u.dmBlocked : []).includes(user?.uid) &&
+                            (!q ||
+                              (u.displayName || '').toLowerCase().includes(q) ||
+                              (u.handle || '').toLowerCase().replace(/^@/, '').includes(q))
+                        );
+                        if (list.length === 0) {
+                          return (
+                            <p className="text-xs text-[#71767b] text-center py-6">
+                              Paylaşılacak kişi yok. Önce birini takip etmelisin.
+                            </p>
+                          );
+                        }
+                        return list.map((u) => (
+                          <button
+                            key={u.uid}
+                            type="button"
+                            onClick={() => handleSharePostToUser(postActionTarget, u.uid)}
+                            className="w-full flex items-center gap-3 px-2 py-2 rounded-xl hover:bg-[#1d1f23] text-left"
+                          >
+                            {renderAvatar(u, u.displayName, u.avatarColor || 'blue', 'w-9 h-9 text-sm')}
+                            <span className="min-w-0">
+                              <span className="block text-sm font-bold text-white truncate">{u.displayName}</span>
+                              <span className="block text-xs text-[#71767b] truncate">{u.handle}</span>
+                            </span>
+                            <Send className="w-4 h-4 text-[#1d9bf0] ml-auto shrink-0" />
+                          </button>
+                        ));
+                      })()}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {toastMessage && (
             <div className="fixed bottom-20 sm:bottom-6 left-1/2 -translate-x-1/2 z-[70] bg-[#16181c] border border-[#2f3336] text-white px-4 py-2.5 rounded-full shadow-2xl text-xs font-bold flex items-center gap-2 max-w-[92vw]">
               <Sparkles className={`w-4 h-4 shrink-0 ${theme.text}`} />
@@ -6562,6 +6880,21 @@
                                       <Bookmark
                                         className={`w-4 h-4 ${isBookmarked ? 'fill-current' : ''}`}
                                       />
+                                    </div>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    title="Diğer"
+                                    onClick={() => {
+                                      setPostActionTarget(post);
+                                      setPostActionMode('menu');
+                                      setPostShareSearch('');
+                                    }}
+                                    className="flex items-center gap-1.5 group transition hover:text-[#1d9bf0]"
+                                  >
+                                    <div className="p-2 rounded-full group-hover:bg-[#1d9bf0]/10">
+                                      <MoreHorizontal className="w-4 h-4" />
                                     </div>
                                   </button>
                                 </div>
