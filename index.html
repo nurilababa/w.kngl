@@ -28,7 +28,7 @@
       margin: 0;
       width: 100%;
       max-width: 100vw;
-      overflow-x: hidden;
+      overflow-x: clip;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     }
     ::-webkit-scrollbar {
@@ -47,8 +47,8 @@
     }
   </style>
 </head>
-<body class="bg-black text-[#e7e9ea] w-full overflow-x-hidden">
-  <div id="root" class="w-full overflow-x-hidden"></div>
+<body class="bg-black text-[#e7e9ea] w-full overflow-x-clip">
+  <div id="root" class="w-full overflow-x-clip"></div>
 
   <script type="text/babel" data-type="module">
     import React, { useState, useEffect, useMemo, useRef } from 'react';
@@ -667,6 +667,49 @@
       return total;
     }
 
+    function generateVideoPoster(dataUrl) {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (v) => {
+          if (done) return;
+          done = true;
+          resolve(v || '');
+        };
+        try {
+          const v = document.createElement('video');
+          v.muted = true;
+          v.playsInline = true;
+          v.preload = 'auto';
+          v.onloadeddata = () => {
+            try {
+              v.currentTime = Math.min(0.2, (v.duration || 1) / 2);
+            } catch (e) {
+              finish('');
+            }
+          };
+          v.onseeked = () => {
+            try {
+              const w = v.videoWidth || 480;
+              const h = v.videoHeight || 270;
+              const scale = Math.min(1, 480 / w);
+              const c = document.createElement('canvas');
+              c.width = Math.max(1, Math.round(w * scale));
+              c.height = Math.max(1, Math.round(h * scale));
+              c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+              finish(c.toDataURL('image/jpeg', 0.6));
+            } catch (e) {
+              finish('');
+            }
+          };
+          v.onerror = () => finish('');
+          setTimeout(() => finish(''), 3000);
+          v.src = dataUrl;
+        } catch (e) {
+          finish('');
+        }
+      });
+    }
+
     const mediaLoading = new Map();
     function loadMediaFromChunks(postId, total) {
       if (mediaCache.has(postId)) return Promise.resolve(mediaCache.get(postId));
@@ -691,7 +734,7 @@
       return url;
     }
 
-    function ChunkedVideo({ postId, total }) {
+    function ChunkedVideo({ postId, total, poster }) {
       const [src, setSrc] = React.useState(mediaCache.get(postId) || null);
       const [failed, setFailed] = React.useState(false);
       const [tryNo, setTryNo] = React.useState(0);
@@ -743,7 +786,17 @@
       }, [visible, tryNo, src, postId, total]);
 
       if (src) {
-        return <video src={src} controls playsInline preload="metadata" className="w-full max-h-96 object-contain bg-black" />;
+        return <video src={src} poster={poster || undefined} controls playsInline preload="metadata" className="w-full max-h-96 object-contain bg-black" />;
+      }
+      if (poster && !failed) {
+        return (
+          <div ref={boxRef} className="relative">
+            <img src={poster} alt="" className="w-full max-h-96 object-contain bg-black" />
+            <div className="absolute inset-0 flex items-center justify-center bg-black/25">
+              <div className="w-9 h-9 rounded-full border-2 border-white/80 border-t-transparent animate-spin" />
+            </div>
+          </div>
+        );
       }
       return (
         <div ref={boxRef} className="p-8 flex flex-col items-center justify-center gap-2 text-center min-h-[140px]">
@@ -915,6 +968,7 @@
       const [showMediaUrlInput, setShowMediaUrlInput] = useState(false);
       const [showEmojiBar, setShowEmojiBar] = useState(false);
       const [publishingPost, setPublishingPost] = useState(false);
+      const newPostPosterRef = useRef(null);
       const [postActionTarget, setPostActionTarget] = useState(null);
       const [postActionMode, setPostActionMode] = useState('menu');
       const [postShareSearch, setPostShareSearch] = useState('');
@@ -3008,6 +3062,10 @@
             const videoUrl = await readVideoFileAsDataUrl(file);
             setNewPostMedia(videoUrl);
             setNewPostMediaType('video');
+            newPostPosterRef.current = null;
+            generateVideoPoster(videoUrl).then((pv) => {
+              newPostPosterRef.current = pv || '';
+            });
           } else {
             let imgUrl = await compressImageFile(file, 900, 900);
             if (imgUrl.length > 800000) imgUrl = await compressImageFile(file, 600, 600);
@@ -3098,6 +3156,13 @@
         const postId = 'post_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6);
         const chunkedVideo = isVideo && online;
         const mediaChunks = chunkedVideo ? Math.ceil(cleanMedia.length / MEDIA_CHUNK_SIZE) : 0;
+        let posterImg = '';
+        if (chunkedVideo) {
+          posterImg = newPostPosterRef.current;
+          if (posterImg === null || posterImg === undefined) posterImg = await generateVideoPoster(cleanMedia);
+          if (posterImg && posterImg.length > 150000) posterImg = '';
+          newPostPosterRef.current = null;
+        }
 
         const postObj = {
           id: postId,
@@ -3111,6 +3176,7 @@
           image: chunkedVideo ? '' : cleanMedia,
           mediaType: newPostMediaType,
           mediaChunks,
+          poster: posterImg,
           likes: [],
           reposts: [],
           replies: [],
@@ -4124,7 +4190,7 @@
       const pendingAppealsCount = banAppeals.filter((a) => a.status === 'pending').length;
 
       return (
-        <div className="min-h-screen w-full overflow-x-hidden bg-black text-[#e7e9ea] flex justify-center selection:bg-[#1d9bf0]/30">
+        <div className="min-h-screen w-full overflow-x-clip bg-black text-[#e7e9ea] flex justify-center selection:bg-[#1d9bf0]/30">
           {postActionTarget && (
             <div
               className="fixed inset-0 z-[60] bg-black/70 flex items-center justify-center p-4"
@@ -4410,7 +4476,7 @@
             </div>
           )}
 
-          <div className="w-full max-w-[1280px] flex justify-between min-w-0">
+          <div className="w-full max-w-[1280px] flex justify-between items-start min-w-0">
             <header className="hidden sm:flex flex-col justify-between w-[76px] xl:w-[260px] px-2 xl:px-3 py-3 sticky top-0 h-screen border-r border-[#2f3336] overflow-y-auto shrink-0">
               <div className="flex flex-col items-center xl:items-start space-y-1 w-full">
                 <div className="flex items-center justify-between w-full px-1">
@@ -6802,7 +6868,7 @@
                                   <div className="mt-3 rounded-2xl overflow-hidden border border-[#2f3336] bg-black">
                                     {post.mediaType === 'video' ? (
                                       post.mediaChunks ? (
-                                        <ChunkedVideo postId={post.mediaKey || post.id} total={post.mediaChunks} />
+                                        <ChunkedVideo postId={post.mediaKey || post.id} total={post.mediaChunks} poster={post.poster} />
                                       ) : (
                                         <video src={post.image} controls className="w-full max-h-96 object-contain" />
                                       )
