@@ -1715,15 +1715,33 @@
         }
       }, [myNotifications, user, currentProfile?.notificationsEnabled]);
 
+      // Kick gibi: yeni mesaj gelince sohbet en alta iner (yukarı kaydırmadıysan).
+      // Kendi mesajını gönderince HER ZAMAN en alta iner.
+      const forceChatBottomRef = useRef(false);
+      const programmaticScrollRef = useRef(false);
+      const scrollChatToBottom = () => {
+        const el = chatContainerRef.current;
+        if (!el) return;
+        programmaticScrollRef.current = true;
+        el.scrollTop = el.scrollHeight;
+        requestAnimationFrame(() => {
+          el.scrollTop = el.scrollHeight;
+          setTimeout(() => {
+            programmaticScrollRef.current = false;
+          }, 80);
+        });
+      };
       useEffect(() => {
-        if (activeNav === 'livechat' && !isChatPaused) {
-          chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+        if (activeNav !== 'livechat') return;
+        if (forceChatBottomRef.current || !isChatPaused) {
+          forceChatBottomRef.current = false;
+          scrollChatToBottom();
         }
-      }, [chatMessages.length, activeNav, isChatPaused]);
+      }, [chatMessages, activeNav, isChatPaused]);
 
       const handleChatScroll = () => {
         const el = chatContainerRef.current;
-        if (!el) return;
+        if (!el || programmaticScrollRef.current) return;
         const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
         if (distanceFromBottom > 48) {
           setIsChatPaused(true);
@@ -1734,7 +1752,7 @@
 
       const resumeChatScroll = () => {
         setIsChatPaused(false);
-        chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+        scrollChatToBottom();
       };
 
       useEffect(() => {
@@ -3646,6 +3664,8 @@
           createdAt: serverNow()
         };
         const msgForServer = { ...msgObj, serverAt: serverTimestamp() };
+        forceChatBottomRef.current = true;
+        setIsChatPaused(false);
 
         setChatMessages((prev) => {
           const updated = [...prev, msgObj];
