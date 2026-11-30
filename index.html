@@ -74,7 +74,7 @@
       setDoc,
       addDoc,
       updateDoc,
-      deleteDoc, onSnapshot, arrayUnion, arrayRemove, increment, getDoc, getDocFromServer, getDocsFromServer } from 'firebase/firestore';
+      deleteDoc, onSnapshot, arrayUnion, arrayRemove, increment, getDoc, getDocFromServer, getDocsFromServer, serverTimestamp } from 'firebase/firestore';
     import {
       Home,
       Bookmark,
@@ -212,6 +212,36 @@
         fbAuthPromise = null;
       });
       return fbAuthPromise;
+    }
+
+    // Cihaz saatleri farklı olabilir (biri birkaç dakika geri). Sıralama bozulmasın diye
+    // herkes Firebase sunucusunun saatini kullanır.
+    let serverClockOffset = 0;
+    function serverNow() {
+      return Date.now() + serverClockOffset;
+    }
+    async function syncServerClock() {
+      if (!db) return;
+      try {
+        await ensureFbAuth();
+        const uidPart = (auth && auth.currentUser && auth.currentUser.uid) || 'anon';
+        const ref = doc(db, 'artifacts', appId, 'public', 'data', 'diagnostics', 'clock_' + uidPart);
+        const t0 = Date.now();
+        await setDoc(ref, { t: serverTimestamp() });
+        const t1 = Date.now();
+        const snap = await getDocFromServer(ref);
+        const ts = snap.exists() ? snap.data().t : null;
+        if (ts && typeof ts.toMillis === 'function') {
+          serverClockOffset = ts.toMillis() - Math.round((t0 + t1) / 2);
+        }
+      } catch (e) {}
+    }
+    function tsToMs(v) {
+      if (!v) return 0;
+      if (typeof v === 'number') return v;
+      if (typeof v.toMillis === 'function') return v.toMillis();
+      if (typeof v.seconds === 'number') return v.seconds * 1000 + Math.floor((v.nanoseconds || 0) / 1e6);
+      return 0;
     }
 
     // Veritabanına yazma: oturum hazırsa hemen, değilse oturum açılınca yazar.
@@ -620,7 +650,7 @@
 
     function formatRelativeTime(timestamp) {
       if (!timestamp) return 'Şimdi';
-      const diffSeconds = Math.floor((Date.now() - timestamp) / 1000);
+      const diffSeconds = Math.floor((serverNow() - timestamp) / 1000);
       if (diffSeconds < 60) return 'Şimdi';
       const diffMinutes = Math.floor(diffSeconds / 60);
       if (diffMinutes < 60) return `${diffMinutes}d`;
@@ -947,7 +977,13 @@
       const [user, setUser] = useState(null);
       const [authReady, setAuthReady] = useState(false);
       const [dbRetry, setDbRetry] = useState(0);
-      const [dbTestResult, setDbTestResult] = useState('');
+
+      useEffect(() => {
+        if (!db || !authReady) return;
+        syncServerClock();
+        const t = setInterval(syncServerClock, 10 * 60 * 1000);
+        return () => clearInterval(t);
+      }, [authReady]);
 
       useEffect(() => {
         if (!auth) return;
@@ -965,48 +1001,6 @@
         });
         return () => unsub();
       }, []);
-      const [dbTesting, setDbTesting] = useState(false);
-
-      const handleDbTest = async () => {
-        setDbTesting(true);
-        const lines = [];
-        try {
-          lines.push('Proje: ' + (appId || '?'));
-          if (!db) {
-            lines.push('Veritabanı: BAĞLI DEĞİL (site yerel modda çalışıyor)');
-          } else {
-            const cu = auth && auth.currentUser;
-            lines.push(
-              'Giriş: ' + (cu ? (cu.isAnonymous ? 'anonim giriş var' : 'e-posta hesabı: ' + (cu.email || '?')) : 'YOK (giriş yapılamamış)')
-            );
-            const testRef = doc(db, 'artifacts', appId, 'public', 'data', 'diagnostics', (cu && cu.uid) || 'nouser');
-            try {
-              await setDoc(testRef, { at: Date.now(), by: (currentProfile && currentProfile.displayName) || '?' });
-              lines.push('Yazma testi: BAŞARILI');
-            } catch (e1) {
-              lines.push('Yazma testi: HATA -> ' + ((e1 && (e1.code || e1.message)) || '?'));
-            }
-            try {
-              const back = await getDocFromServer(testRef);
-              lines.push('Okuma testi (sunucudan): ' + (back.exists() ? 'BAŞARILI' : 'doküman bulunamadı'));
-            } catch (e2) {
-              lines.push('Okuma testi: HATA -> ' + ((e2 && (e2.code || e2.message)) || '?'));
-            }
-            try {
-              const us = await getDocsFromServer(collection(db, 'artifacts', appId, 'public', 'data', 'users'));
-              const ps = await getDocsFromServer(collection(db, 'artifacts', appId, 'public', 'data', 'posts'));
-              lines.push('Sunucudaki üye sayısı: ' + us.size + ' | gönderi sayısı: ' + ps.size);
-              lines.push('Bu ekranda görünen üye: ' + Object.keys(allUsers).length + ' | gönderi: ' + posts.length);
-            } catch (e3) {
-              lines.push('Sunucudan liste alma: HATA -> ' + ((e3 && (e3.code || e3.message)) || '?'));
-            }
-          }
-        } catch (e) {
-          lines.push('Test hatası: ' + ((e && (e.code || e.message)) || '?'));
-        }
-        setDbTestResult(lines.join('\n'));
-        setDbTesting(false);
-      };
       const dbRetryRef = useRef(0);
       const dbRetryTimerRef = useRef(null);
       const lastDbToastRef = useRef({ at: 0, msg: '' });
@@ -1227,7 +1221,7 @@
       const [wheelSpinning, setWheelSpinning] = useState(false);
       const [wheelRotation, setWheelRotation] = useState(0);
       const [wheelResult, setWheelResult] = useState(null);
-      const [nowTick, setNowTick] = useState(Date.now());
+      const [nowTick, setNowTick] = useState(serverNow());
 
       const [giftTargetUser, setGiftTargetUser] = useState(null);
       const [giftAmount, setGiftAmount] = useState(50);
@@ -1290,7 +1284,7 @@
 
       useEffect(() => {
         const interval = setInterval(() => {
-          setNowTick(Date.now());
+          setNowTick(serverNow());
         }, 1000);
         return () => clearInterval(interval);
       }, []);
@@ -1395,8 +1389,13 @@
           collection(db, 'artifacts', appId, 'public', 'data', 'livechat'),
           (snap) => {
             const list = [];
-            snap.forEach((d) => list.push({ ...d.data(), id: d.id }));
-            list.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+            snap.forEach((d) => {
+              const raw = d.data({ serverTimestamps: 'estimate' });
+              const { serverAt, ...rest } = raw;
+              const sMs = tsToMs(serverAt);
+              list.push({ ...rest, id: d.id, sortAt: d.metadata.hasPendingWrites ? serverNow() : sMs || rest.createdAt || 0 });
+            });
+            list.sort((a, b) => (a.sortAt || a.createdAt || 0) - (b.sortAt || b.createdAt || 0));
             setChatMessages(list);
             writeLocalStore(STORAGE_KEYS.CHAT, list);
           },
@@ -1657,7 +1656,7 @@
           message,
           ...extraData,
           read: false,
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
 
         setNotifications((prev) => {
@@ -2777,7 +2776,7 @@
           senderUid: user.uid,
           receiverUid: activeDmPartnerUid,
           text: cleanMsg,
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
         setDirectMessages((prev) => {
           const updated = [...prev, dmObj];
@@ -2872,7 +2871,7 @@
           senderUid: user.uid,
           receiverUid: targetUid,
           text: body,
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
         setDirectMessages((prev) => {
           const updated = [...prev, dmObj];
@@ -2952,7 +2951,7 @@
           authorRole: currentProfile.role || 'mod',
           title: announcementTitle.trim() || 'Topluluk Duyurusu',
           body: announcementBody.trim(),
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
         setAnnouncements((prev) => {
           const updated = [annObj, ...prev];
@@ -2996,7 +2995,7 @@
           rewardRole: eventRewardRole,
           rewardGiftText: eventRewardGiftText.trim(),
           participants: [],
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
         setEventsList((prev) => {
           const updated = [evObj, ...prev];
@@ -3106,7 +3105,7 @@
           maxSpins: Math.max(1, Number(wheelLimitCount) || 1),
           period: wheelPeriod,
           segments: wheelSegmentsDraft,
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
         setCustomWheels((prev) => {
           const updated = [cwObj, ...prev];
@@ -3318,7 +3317,7 @@
           reposts: [],
           replies: [],
           views: 0, viewedBy: [], isPinned: false,
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
 
         setPosts((prev) => {
@@ -3409,7 +3408,7 @@
           views: 0,
           viewedBy: [],
           isPinned: false,
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
 
         // Paylaşan kişi videoyu hemen görsün (internetten tekrar indirmeye gerek yok)
@@ -3570,7 +3569,7 @@
           authorName: currentProfile.displayName,
           authorColor: currentProfile.avatarColor || 'blue',
           text: cleanReply,
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
 
         const nextReplies = [...(activeReplyingPost.replies || []), newReply];
@@ -3644,8 +3643,9 @@
               }
             : null,
           text: cleanMsg,
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
+        const msgForServer = { ...msgObj, serverAt: serverTimestamp() };
 
         setChatMessages((prev) => {
           const updated = [...prev, msgObj];
@@ -3654,7 +3654,7 @@
         });
 
         if (db) { fbWrite(() => {
-          addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'livechat'), msgObj).catch(
+          addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'livechat'), msgForServer).catch(
             reportDbError
           );
         }); }
@@ -3750,7 +3750,7 @@
           mediaUrl: storyMediaInput || '',
           bgGradient: storyBgGradient,
           views: [],
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
 
         setStories((prev) => {
@@ -3956,7 +3956,7 @@
           bannedByUid: currentProfile.bannedByUid || '',
           appealMessage: appealText.trim(),
           status: 'pending',
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
 
         setBanAppeals((prev) => {
@@ -4071,7 +4071,7 @@
           imageUrl: newEmoteImageInput,
           isSpecial: newEmoteIsSpecial,
           cost: newEmoteIsSpecial ? Math.max(50, Number(newEmoteCostInput) || 500) : 0,
-          createdAt: Date.now()
+          createdAt: serverNow()
         };
 
         setCustomEmotes((prev) => {
@@ -6372,23 +6372,6 @@
 
                   {settingsSection === 'general' && (
                     <div className="space-y-4">
-                      <div className="p-4 rounded-2xl bg-[#16181c] border border-[#2f3336] space-y-2.5">
-                        <h3 className="font-extrabold text-sm text-white">Bağlantı Testi</h3>
-                        <p className="text-xs text-[#71767b] leading-relaxed">
-                          Veritabanına bağlanıp bağlanamadığını ve gönderilerin sunucuya gidip gitmediğini kontrol eder.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={handleDbTest}
-                          disabled={dbTesting}
-                          className="w-full py-2 rounded-full bg-white text-black font-extrabold text-xs disabled:opacity-60"
-                        >
-                          {dbTesting ? 'Test ediliyor...' : 'Bağlantıyı Test Et'}
-                        </button>
-                        {dbTestResult && (
-                          <pre className="text-[11px] text-[#e7e9ea] bg-black border border-[#2f3336] rounded-xl p-3 whitespace-pre-wrap break-words">{dbTestResult}</pre>
-                        )}
-                      </div>
                       <div className="p-4 rounded-2xl bg-[#16181c] border border-[#1d9bf0]/40 space-y-2.5">
                         <div className="flex items-center justify-between gap-2">
                           <h3 className="font-extrabold text-sm text-white flex items-center gap-2">
