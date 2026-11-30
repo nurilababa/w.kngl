@@ -63,7 +63,8 @@
       updatePassword,
       signOut,
       GoogleAuthProvider,
-      signInWithPopup
+      signInWithPopup,
+      onAuthStateChanged
     } from 'firebase/auth';
     import {
       getFirestore,
@@ -182,6 +183,51 @@
       const code = (e && (e.code || e.message)) || 'bilinmeyen-hata';
       console.warn('[Firestore]', code);
       setDbStatus('error', String(code));
+    }
+
+    // Firebase oturumu yoksa (ör. çıkış yapınca) anonim oturumu yeniden aç.
+    // Böylece yazmalar asla sessizce "sadece bu cihazda" kalmaz.
+    let fbAuthPromise = null;
+    function ensureFbAuth() {
+      if (!auth) return Promise.resolve(null);
+      if (auth.currentUser) return Promise.resolve(auth.currentUser);
+      if (fbAuthPromise) return fbAuthPromise;
+      fbAuthPromise = (async () => {
+        try {
+          if (auth.authStateReady) await auth.authStateReady();
+        } catch (e0) {}
+        if (auth.currentUser) return auth.currentUser;
+        let lastErr = null;
+        for (let i = 0; i < 5; i++) {
+          try {
+            const cred = await signInAnonymously(auth);
+            return cred.user;
+          } catch (e1) {
+            lastErr = e1;
+            await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
+          }
+        }
+        throw lastErr;
+      })().finally(() => {
+        fbAuthPromise = null;
+      });
+      return fbAuthPromise;
+    }
+
+    // Veritabanına yazma: oturum hazırsa hemen, değilse oturum açılınca yazar.
+    function fbWrite(fn) {
+      const run = () => {
+        try {
+          fn();
+        } catch (e) {
+          reportDbError(e);
+        }
+      };
+      if (auth && auth.currentUser) {
+        run();
+        return;
+      }
+      ensureFbAuth().then(run).catch(reportDbError);
     }
 
     const STORAGE_KEYS = {
@@ -672,7 +718,10 @@
           }
           try {
             await signInAnonymously(mAuth);
-          } catch (e2) {}
+          } catch (e2) {
+            await ensureFbAuth();
+            return db;
+          }
           return mediaDbHolder;
         } catch (e) {
           return db;
@@ -899,6 +948,23 @@
       const [authReady, setAuthReady] = useState(false);
       const [dbRetry, setDbRetry] = useState(0);
       const [dbTestResult, setDbTestResult] = useState('');
+
+      useEffect(() => {
+        if (!auth) return;
+        let hadNull = false;
+        const unsub = onAuthStateChanged(auth, (fbUser) => {
+          if (!fbUser) {
+            hadNull = true;
+            ensureFbAuth().catch(reportDbError);
+          } else if (hadNull || dbStatusStore.status === 'error') {
+            hadNull = false;
+            dbStatusStore.error = '';
+            setDbStatus('online');
+            setDbRetry((n) => n + 1);
+          }
+        });
+        return () => unsub();
+      }, []);
       const [dbTesting, setDbTesting] = useState(false);
 
       const handleDbTest = async () => {
@@ -1244,19 +1310,8 @@
           try {
             if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
               await signInWithCustomToken(auth, __initial_auth_token);
-            } else if (!auth.currentUser) {
-              let lastErr = null;
-              for (let i = 0; i < 4; i++) {
-                try {
-                  await signInAnonymously(auth);
-                  lastErr = null;
-                  break;
-                } catch (e2) {
-                  lastErr = e2;
-                  await new Promise((r) => setTimeout(r, 1500));
-                }
-              }
-              if (lastErr) throw lastErr;
+            } else {
+              await ensureFbAuth();
             }
           } catch (e) {
             reportDbError(e);
@@ -1285,12 +1340,15 @@
 
         const onListenError = (e) => {
           reportDbError(e);
-          if (dbRetryRef.current < 8 && !dbRetryTimerRef.current) {
+          if (!dbRetryTimerRef.current) {
             dbRetryRef.current += 1;
+            const wait = Math.min(30000, 2000 * dbRetryRef.current);
             dbRetryTimerRef.current = setTimeout(() => {
               dbRetryTimerRef.current = null;
-              setDbRetry((n) => n + 1);
-            }, 3000);
+              ensureFbAuth()
+                .catch(() => {})
+                .finally(() => setDbRetry((n) => n + 1));
+            }, wait);
           }
         };
 
@@ -1570,11 +1628,11 @@
           };
           const updatedMap = { ...prev, [targetUid]: updatedUser };
           writeLocalStore(STORAGE_KEYS.USERS, updatedMap);
-          if (db && auth?.currentUser) {
+          if (db) { fbWrite(() => {
             setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', targetUid), updatedUser, {
               merge: true
             }).catch(reportDbError);
-          }
+          }); }
           return updatedMap;
         });
       };
@@ -1608,12 +1666,12 @@
           return updated;
         });
 
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           setDoc(
             doc(db, 'artifacts', appId, 'public', 'data', 'notifications', notifObj.id),
             notifObj
           ).catch(reportDbError);
-        }
+        }); }
       };
 
       const markMyNotificationsRead = () => {
@@ -1621,11 +1679,11 @@
         setNotifications((prev) => {
           const updated = prev.map((n) => {
             if (n.targetUid === user.uid && !n.read) {
-              if (db && auth?.currentUser) {
+              if (db) { fbWrite(() => {
                 updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'notifications', n.id), {
                   read: true
                 }).catch(reportDbError);
-              }
+              }); }
               return { ...n, read: true };
             }
             return n;
@@ -1696,11 +1754,11 @@
           const updated = prev.map((p) => {
             if (!idSet.has(p.id)) return p;
             const nextViews = (p.views || 0) + 1;
-            if (db && auth?.currentUser) {
+            if (db) { fbWrite(() => {
               updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', p.id), {
                 views: nextViews
               }).catch(reportDbError);
-            }
+            }); }
             return { ...p, views: nextViews };
           });
           writeLocalStore(STORAGE_KEYS.POSTS, updated);
@@ -1808,12 +1866,12 @@
           writeLocalStore(STORAGE_KEYS.POSTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId), {
             views: increment(1),
             viewedBy: arrayUnion(user.uid)
           }).catch(reportDbError);
-        }
+        }); }
       };
 
       useEffect(() => {
@@ -1855,11 +1913,11 @@
 
       // Videoları kaydırmadan ÖNCE arka planda hazırla (Twitter gibi)
       useEffect(() => {
-        if (!db || !auth?.currentUser) return;
+        if (!db) return;
         const list = [...posts]
           .filter((p) => p.mediaType === 'video' && p.mediaChunks && p.mediaReady !== false && !mediaCache.has(p.mediaKey || p.id))
           .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
-          .slice(0, 6);
+          .slice(0, 3);
         if (list.length === 0) return;
         let cancelled = false;
         let idx = 0;
@@ -2082,11 +2140,11 @@
               return updated;
             });
 
-            if (db && auth?.currentUser) {
+            if (db) { fbWrite(() => {
               setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', uid), profileData, {
                 merge: true
               }).catch(reportDbError);
-            }
+            }); }
 
             showToast(
               assignSiteManager
@@ -2287,11 +2345,11 @@
             writeLocalStore(STORAGE_KEYS.USERS, updated);
             return updated;
           });
-          if (db && auth?.currentUser) {
+          if (db) { fbWrite(() => {
             setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', uid), profileData, {
               merge: true
             }).catch(reportDbError);
-          }
+          }); }
         } else if (assignSiteManager && !hasRole(existingUser, 'site_manager')) {
           const nextRoles = Array.from(
             new Set([...normalizeUserRoles(existingUser), 'site_manager'])
@@ -2612,8 +2670,13 @@
 
       const handleSignOut = async () => {
         try {
-          if (auth) await signOut(auth);
-        } catch {}
+          if (auth && auth.currentUser && !auth.currentUser.isAnonymous) {
+            await signOut(auth);
+          }
+          await ensureFbAuth();
+        } catch (e) {
+          reportDbError(e);
+        }
         localStorage.removeItem(STORAGE_KEYS.ACTIVE_USER);
         setUser(null);
         setActiveNav('home');
@@ -2676,12 +2739,12 @@
           writeLocalStore(STORAGE_KEYS.NOTIFICATIONS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'notifications', notif.id), {
             requestStatus: newStatus,
             read: true
           }).catch(reportDbError);
-        }
+        }); }
         if (accept) {
           sendUserNotification(requesterUid, 'dm', currentProfile.displayName + ' mesaj isteğini kabul etti.');
           setActiveDmPartnerUid(requesterUid);
@@ -2721,9 +2784,9 @@
           writeLocalStore(STORAGE_KEYS.DMS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'dms'), dmObj).catch(reportDbError);
-        }
+        }); }
         {
           const recvAccepted = Array.isArray(targetProf?.dmAccepted) ? targetProf.dmAccepted : [];
           const recvFollowsMe = Array.isArray(targetProf?.following) ? targetProf.following.includes(user.uid) : false;
@@ -2816,9 +2879,9 @@
           writeLocalStore(STORAGE_KEYS.DMS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'dms'), dmObj).catch(reportDbError);
-        }
+        }); }
         const recvAccepted = Array.isArray(targetProf?.dmAccepted) ? targetProf.dmAccepted : [];
         const recvFollowsMe = Array.isArray(targetProf?.following) ? targetProf.following.includes(user.uid) : false;
         if (!recvAccepted.includes(user.uid) && !recvFollowsMe) {
@@ -2896,11 +2959,11 @@
           writeLocalStore(STORAGE_KEYS.ANNOUNCEMENTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'announcements'), annObj).catch(
             () => {}
           );
-        }
+        }); }
         setAnnouncementTitle('');
         setAnnouncementBody('');
         showToast('Resmi duyuru yayınlandı!');
@@ -2912,11 +2975,11 @@
           writeLocalStore(STORAGE_KEYS.ANNOUNCEMENTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'announcements', annId)).catch(
             () => {}
           );
-        }
+        }); }
       };
 
       const handleCreateEvent = (e) => {
@@ -2940,9 +3003,9 @@
           writeLocalStore(STORAGE_KEYS.EVENTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'events'), evObj).catch(reportDbError);
-        }
+        }); }
         setEventTitleInput('');
         setEventDescInput('');
         setEventRewardGiftText('');
@@ -2956,9 +3019,9 @@
           writeLocalStore(STORAGE_KEYS.EVENTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'events', evId)).catch(reportDbError);
-        }
+        }); }
       };
 
       const handleJoinEvent = (ev) => {
@@ -2974,11 +3037,11 @@
           writeLocalStore(STORAGE_KEYS.EVENTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'events', ev.id), {
             participants: nextParticipants
           }).catch(reportDbError);
-        }
+        }); }
 
         if (ev.rewardType === 'points' && !isSiteManager) {
           const ptsGain = Number(ev.rewardPoints) || 0;
@@ -3050,11 +3113,11 @@
           writeLocalStore(STORAGE_KEYS.CUSTOM_WHEELS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'custom_wheels'), cwObj).catch(
             () => {}
           );
-        }
+        }); }
         setWheelTitleInput('');
         setWheelSegmentsDraft([]);
         setShowCreateWheelModal(false);
@@ -3067,11 +3130,11 @@
           writeLocalStore(STORAGE_KEYS.CUSTOM_WHEELS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'custom_wheels', cwId)).catch(
             () => {}
           );
-        }
+        }); }
       };
 
       const getCustomWheelRemainingSpins = (cw) => {
@@ -3264,11 +3327,11 @@
           return updated;
         });
 
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'posts'), postObj).catch(
             reportDbError
           );
-        }
+        }); }
 
         setNewPostText('');
         setNewPostMedia('');
@@ -3302,7 +3365,19 @@
           return;
         }
 
-        const online = !!(db && auth?.currentUser);
+        let online = false;
+        if (db) {
+          try {
+            await ensureFbAuth();
+            online = !!(auth && auth.currentUser);
+          } catch (e) {
+            reportDbError(e);
+          }
+          if (!online) {
+            showToast('Sunucuya bağlanılamadı, gönderi paylaşılamadı. İnternetini kontrol edip tekrar dene.');
+            return;
+          }
+        }
         const postId = 'post_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6);
         const chunkedVideo = isVideo && online;
         const mediaChunks = chunkedVideo ? Math.ceil(cleanMedia.length / MEDIA_CHUNK_SIZE) : 0;
@@ -3397,12 +3472,12 @@
           writeLocalStore(STORAGE_KEYS.POSTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId)).catch(reportDbError);
           const delPost = postsRef.current.find((x) => x.id === postId);
           const delKey = (delPost && delPost.mediaKey) || postId;
           if (delPost && delPost.mediaChunks) deleteMediaChunks(delKey, delPost.mediaChunks);
-        }
+        }); }
         showToast('Gönderi silindi.');
       };
 
@@ -3413,11 +3488,11 @@
           writeLocalStore(STORAGE_KEYS.POSTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', post.id), {
             isPinned: nextPinned
           }).catch(reportDbError);
-        }
+        }); }
         showToast(nextPinned ? 'Gönderi en üste sabitlendi.' : 'Gönderi sabiti kaldırıldı.');
       };
 
@@ -3431,14 +3506,14 @@
           writeLocalStore(STORAGE_KEYS.POSTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', post.id), {
             likes: hasLiked ? arrayRemove(user.uid) : arrayUnion(user.uid)
           }).catch((err) => {
             reportDbError(err);
             showToast('Beğeni kaydedilemedi. İnternetini kontrol et.');
           });
-        }
+        }); }
       };
 
       const handleToggleRepost = (post) => {
@@ -3451,14 +3526,14 @@
           writeLocalStore(STORAGE_KEYS.POSTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', post.id), {
             reposts: hasRep ? arrayRemove(user.uid) : arrayUnion(user.uid)
           }).catch((err) => {
             reportDbError(err);
             showToast('İşlem kaydedilemedi. İnternetini kontrol et.');
           });
-        }
+        }); }
       };
 
       const handleDeleteReply = (postId, replyId) => {
@@ -3470,11 +3545,11 @@
           writeLocalStore(STORAGE_KEYS.POSTS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', postId), {
             replies: nextReplies
           }).catch(reportDbError);
-        }
+        }); }
         showToast('Yorum silindi.');
       };
 
@@ -3507,14 +3582,14 @@
           return updated;
         });
 
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'posts', activeReplyingPost.id), {
             replies: arrayUnion(newReply)
           }).catch((err) => {
             reportDbError(err);
             showToast('Yorum kaydedilemedi. İnternetini kontrol et.');
           });
-        }
+        }); }
 
         setSendingReply(false);
         setReplyText('');
@@ -3578,11 +3653,11 @@
           return updated;
         });
 
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'livechat'), msgObj).catch(
             reportDbError
           );
-        }
+        }); }
 
         setLastChatSentAt(Date.now());
         setChatReplyTo(null);
@@ -3594,13 +3669,13 @@
         const updated = { ...chatSettings, pinnedMessage: pinned };
         setChatSettings(updated);
         writeLocalStore(STORAGE_KEYS.CHAT_SETTINGS, updated);
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           setDoc(
             doc(db, 'artifacts', appId, 'public', 'data', 'config', 'livechat_settings'),
             updated,
             { merge: true }
           ).catch(reportDbError);
-        }
+        }); }
       };
       const handlePinChatMessage = (msg) => {
         if (!isStaff) return;
@@ -3627,9 +3702,9 @@
           writeLocalStore(STORAGE_KEYS.CHAT, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'livechat', msgId)).catch(reportDbError);
-        }
+        }); }
       };
 
       const handleStoryImageUpload = async (e) => {
@@ -3684,11 +3759,11 @@
           return updated;
         });
 
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'stories'), storyObj).catch(
             reportDbError
           );
-        }
+        }); }
 
         setStoryCaptionInput('');
         setStoryMediaInput('');
@@ -3719,11 +3794,11 @@
           writeLocalStore(STORAGE_KEYS.STORIES, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'stories', storyId)).catch(
             () => {}
           );
-        }
+        }); }
         setViewingStoryGroup(null);
         showToast('Hikaye silindi.');
       };
@@ -3890,11 +3965,11 @@
           return updated;
         });
 
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'appeals'), appealObj).catch(
             () => {}
           );
-        }
+        }); }
 
         setAppealSubmittedMsg('Ban kaldırma talebin yetkililere iletildi.');
         setAppealText('');
@@ -3910,11 +3985,11 @@
           writeLocalStore(STORAGE_KEYS.APPEALS, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'appeals', appeal.id)).catch(
             () => {}
           );
-        }
+        }); }
         showToast(approve ? 'Ban kaldırıldı!' : 'Ban talebi reddedildi.');
       };
 
@@ -4005,12 +4080,12 @@
           return updated;
         });
 
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           setDoc(
             doc(db, 'artifacts', appId, 'public', 'data', 'custom_emotes', emoteObj.id),
             emoteObj
           ).catch(reportDbError);
-        }
+        }); }
 
         setNewEmoteCodeInput('');
         setNewEmoteLabelInput('');
@@ -4028,11 +4103,11 @@
           writeLocalStore(STORAGE_KEYS.CUSTOM_EMOTES, updated);
           return updated;
         });
-        if (db && auth?.currentUser) {
+        if (db) { fbWrite(() => {
           deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'custom_emotes', emoteId)).catch(
             () => {}
           );
-        }
+        }); }
         showToast('Özel emote kaldırıldı.');
       };
 
@@ -5677,7 +5752,7 @@
                               const updated = { ...chatSettings, [mode.key]: !active };
                               setChatSettings(updated);
                               writeLocalStore(STORAGE_KEYS.CHAT_SETTINGS, updated);
-                              if (db && auth?.currentUser) {
+                              if (db) { fbWrite(() => {
                                 setDoc(
                                   doc(
                                     db,
@@ -5691,7 +5766,7 @@
                                   updated,
                                   { merge: true }
                                 ).catch(reportDbError);
-                              }
+                              }); }
                             }}
                             className={`px-3 py-1 rounded-full font-bold border transition ${
                               active
