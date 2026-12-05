@@ -53,7 +53,7 @@
   <script type="text/babel" data-type="module">
     import React, { useState, useEffect, useMemo, useRef } from 'react';
     import { createRoot } from 'react-dom/client';
-    import { initializeApp } from 'firebase/app';
+    import { initializeApp, getApps } from 'firebase/app';
     import {
       getAuth,
       signInAnonymously,
@@ -64,7 +64,11 @@
       signOut,
       GoogleAuthProvider,
       signInWithPopup,
-      onAuthStateChanged
+      onAuthStateChanged,
+      initializeAuth,
+      inMemoryPersistence,
+      EmailAuthProvider,
+      reauthenticateWithCredential
     } from 'firebase/auth';
     import {
       getFirestore,
@@ -74,7 +78,7 @@
       setDoc,
       addDoc,
       updateDoc,
-      deleteDoc, onSnapshot, arrayUnion, arrayRemove, increment, getDoc, getDocFromServer, getDocsFromServer, serverTimestamp } from 'firebase/firestore';
+      deleteDoc, onSnapshot, arrayUnion, arrayRemove, increment, getDoc, getDocFromServer, getDocsFromServer, serverTimestamp, query, where, deleteField } from 'firebase/firestore';
     import {
       Home,
       Bookmark,
@@ -132,6 +136,22 @@
     // KURUCU / SİTE YÖNETİCİSİ E-POSTA KİLİDİ
     // ============================================================================
     const FOUNDER_EMAILS = ['nuriefekaragol59@gmail.com'];
+
+    // GÜVENLİK: Şifre asla herkese açık kayıtta tutulmaz. E-posta sadece kurucu
+    // hesabında kalır (rozet kontrolü için; zaten kodda yazılı).
+    function stripPrivate(p) {
+      if (!p || typeof p !== 'object') return p;
+      const { password, ...rest } = p;
+      if (rest.email && !FOUNDER_EMAILS.includes(String(rest.email).toLowerCase())) delete rest.email;
+      return rest;
+    }
+    function stripPrivateMap(m) {
+      const out = {};
+      Object.keys(m || {}).forEach((k) => {
+        out[k] = stripPrivate(m[k]);
+      });
+      return out;
+    }
 
     // ============================================================================
     // WKNGL FIREBASE BAĞLANTI BİLGİLERİ (wkngl-4cade)
@@ -978,6 +998,96 @@
       const [authReady, setAuthReady] = useState(false);
       const [dbRetry, setDbRetry] = useState(0);
 
+      // Güvenlik güncellemesi: eski sistemle açık kalmış oturumlar bir kez yeniden giriş yapmalı
+      useEffect(() => {
+        if (!authReady || !auth || !user || user.isAnonymous) return;
+        const fbUser = auth.currentUser;
+        if (!fbUser || fbUser.isAnonymous) {
+          localStorage.removeItem(STORAGE_KEYS.ACTIVE_USER);
+          setUser(null);
+          setActiveNav('home');
+          showToast('Güvenlik güncellemesi: Lütfen bir kez daha giriş yap.');
+        }
+      }, [authReady, user?.uid]);
+
+      // Kurucu: tüm eski şifreleri tek seferde güvenli sisteme taşı
+      const [migrateBusy, setMigrateBusy] = useState(false);
+      const [migrateResult, setMigrateResult] = useState('');
+      const handleMigrateAllPasswords = async () => {
+        if (!isSiteManager || !db || !firebaseConfigUsed) return;
+        setMigrateBusy(true);
+        setMigrateResult('');
+        const r = { moved: 0, alreadySafe: 0, keptEmail: 0, skipped: 0, failed: 0 };
+        try {
+          const mApp = getApps().find((a) => a.name === 'migrate') || initializeApp(firebaseConfigUsed, 'migrate');
+          let mAuth;
+          try {
+            mAuth = initializeAuth(mApp, { persistence: inMemoryPersistence });
+          } catch (e0) {
+            mAuth = getAuth(mApp);
+          }
+          const qs = await getDocsFromServer(collection(db, 'artifacts', appId, 'public', 'data', 'users'));
+          for (const d of qs.docs) {
+            const u = d.data() || {};
+            const email = String(u.email || '').toLowerCase();
+            const isFounder = FOUNDER_EMAILS.includes(email);
+            if (!u.password) {
+              r.alreadySafe += 1;
+              continue;
+            }
+            let authUid = u.authUid || null;
+            if (!authUid && email) {
+              try {
+                const c1 = await createUserWithEmailAndPassword(mAuth, email, String(u.password));
+                authUid = c1.user.uid;
+              } catch (e1) {
+                if (e1 && e1.code === 'auth/email-already-in-use') {
+                  try {
+                    const c2 = await signInWithEmailAndPassword(mAuth, email, String(u.password));
+                    authUid = c2.user.uid;
+                  } catch (e2) {
+                    authUid = null;
+                  }
+                } else if (e1 && (e1.code === 'auth/weak-password' || e1.code === 'auth/invalid-email')) {
+                  r.skipped += 1;
+                  continue;
+                } else {
+                  r.failed += 1;
+                  continue;
+                }
+              }
+              try {
+                await signOut(mAuth);
+              } catch (e3) {}
+              await new Promise((res) => setTimeout(res, 300));
+            }
+            const patchDoc = { password: deleteField() };
+            if (authUid) {
+              patchDoc.authUid = authUid;
+              if (!isFounder) patchDoc.email = deleteField();
+            } else {
+              r.keptEmail += 1;
+            }
+            try {
+              await setDoc(d.ref, patchDoc, { merge: true });
+              r.moved += 1;
+            } catch (e4) {
+              r.failed += 1;
+            }
+          }
+          setMigrateResult(
+            'Güvenli sisteme taşınan: ' + r.moved +
+              '\nZaten güvenli: ' + r.alreadySafe +
+              (r.keptEmail ? '\nŞifresi silindi, e-postası ilk girişte silinecek: ' + r.keptEmail : '') +
+              (r.skipped ? '\nŞifresi çok kısa olduğu için atlanan: ' + r.skipped : '') +
+              (r.failed ? '\nHata olan: ' + r.failed + ' (tekrar basabilirsin)' : '')
+          );
+        } catch (err) {
+          setMigrateResult('Hata: ' + ((err && (err.code || err.message)) || '?'));
+        }
+        setMigrateBusy(false);
+      };
+
       useEffect(() => {
         if (!db || !authReady) return;
         syncServerClock();
@@ -1317,7 +1427,7 @@
       }, []);
 
       useEffect(() => {
-        setAllUsers(readLocalStore(STORAGE_KEYS.USERS, {}));
+        setAllUsers(stripPrivateMap(readLocalStore(STORAGE_KEYS.USERS, {})));
         setPosts(readLocalStore(STORAGE_KEYS.POSTS, []));
         setStories(readLocalStore(STORAGE_KEYS.STORIES, []));
         setChatMessages(readLocalStore(STORAGE_KEYS.CHAT, []));
@@ -1350,9 +1460,9 @@
           collection(db, 'artifacts', appId, 'public', 'data', 'users'),
           { includeMetadataChanges: true },
           (snap) => {
-            const map = { ...readLocalStore(STORAGE_KEYS.USERS, {}) };
+            const map = stripPrivateMap(readLocalStore(STORAGE_KEYS.USERS, {}));
             snap.forEach((d) => {
-              map[d.id] = { uid: d.id, ...d.data() };
+              map[d.id] = stripPrivate({ uid: d.id, ...d.data() });
             });
             setAllUsers(map);
             writeLocalStore(STORAGE_KEYS.USERS, map);
@@ -1620,11 +1730,12 @@
         setAllUsers((prev) => {
           const existing = prev[targetUid] || (targetUid === user?.uid ? currentProfile : null);
           if (!existing) return prev;
-          const updatedUser = {
+          const myEmailLower = String(user?.email || '').toLowerCase();
+          const updatedUser = stripPrivate({
             ...existing,
-            ...(targetUid === user?.uid && user?.email ? { email: String(user.email).toLowerCase() } : {}),
+            ...(targetUid === user?.uid && FOUNDER_EMAILS.includes(myEmailLower) ? { email: myEmailLower } : {}),
             ...patch
-          };
+          });
           const updatedMap = { ...prev, [targetUid]: updatedUser };
           writeLocalStore(STORAGE_KEYS.USERS, updatedMap);
           if (db) { fbWrite(() => {
@@ -2058,6 +2169,136 @@
         }
       };
 
+      const usersColRef = () => collection(db, 'artifacts', appId, 'public', 'data', 'users');
+      const userDocRef = (id) => doc(db, 'artifacts', appId, 'public', 'data', 'users', id);
+
+      // Giriş yapan Firebase hesabına ait profili bul
+      const findProfileByAuthUid = async (authUid) => {
+        const local = Object.values(allUsers).find((u) => u && (u.authUid === authUid || u.uid === authUid));
+        if (local) return local;
+        if (!db) return null;
+        try {
+          const d = await getDocFromServer(userDocRef(authUid));
+          if (d.exists()) return stripPrivate({ uid: d.id, ...d.data() });
+        } catch (e) {}
+        try {
+          const qs = await getDocsFromServer(query(usersColRef(), where('authUid', '==', authUid)));
+          if (!qs.empty) return stripPrivate({ uid: qs.docs[0].id, ...qs.docs[0].data() });
+        } catch (e) {}
+        return null;
+      };
+
+      // Eski (güvenli sisteme taşınmamış) hesapları e-postayla bul — sadece giriş anında, sunucudan
+      const findLegacyByEmail = async (emailLower) => {
+        if (!db || !emailLower) return [];
+        const qs = await getDocsFromServer(query(usersColRef(), where('email', '==', emailLower)));
+        return qs.docs.map((d) => ({ uid: d.id, ...d.data() }));
+      };
+
+      // Profili güvenli hale getir: şifreyi sil, e-postayı sil (kurucu hariç), Firebase hesabına bağla
+      const secureProfileDoc = (profileUid, authUid, emailLower) => {
+        if (!db || !profileUid) return;
+        const isFounder = FOUNDER_EMAILS.includes(emailLower);
+        fbWrite(() => {
+          setDoc(
+            userDocRef(profileUid),
+            {
+              authUid,
+              password: deleteField(),
+              email: isFounder ? emailLower : deleteField()
+            },
+            { merge: true }
+          ).catch(reportDbError);
+        });
+      };
+
+      const buildNewProfile = (uid, emailLower, cleanName, handle, extra = {}) => {
+        const assignSiteManager = FOUNDER_EMAILS.includes(emailLower);
+        return {
+          uid,
+          authUid: uid,
+          ...(assignSiteManager ? { email: emailLower } : {}),
+          displayName: cleanName,
+          handle,
+          bio: assignSiteManager ? 'w.kngl Site Yöneticisi & Kurucu' : 'w.kngl üyesi',
+          location: 'Türkiye',
+          website: '',
+          avatarColor: assignSiteManager ? 'amber' : 'blue',
+          nickColor: 'white',
+          avatarUrl: '',
+          bannerUrl: '',
+          avatarZoom: 1,
+          avatarPosX: 50,
+          avatarPosY: 50,
+          bannerZoom: 1,
+          bannerPosX: 50,
+          bannerPosY: 50,
+          role: assignSiteManager ? 'site_manager' : 'member',
+          roles: assignSiteManager ? ['site_manager'] : [],
+          points: 100,
+          level: 1,
+          followers: [],
+          following: [],
+          unlockedEmojis: [],
+          customBadges: [],
+          customWheelHistory: {},
+          notificationsEnabled: true,
+          lastWheelSpin: 0,
+          subscriptionExpiresAt: 0,
+          autoRenewSub: true,
+          isBanned: false,
+          banReason: '',
+          timeoutUntil: 0,
+          timeoutReason: '',
+          joinedAt: Date.now(),
+          lastActiveAt: Date.now(),
+          ...extra
+        };
+      };
+
+      const uniqueHandleFrom = (base) => {
+        const clean = (base || '').toLowerCase().replace(/[^a-z0-9_]/g, '') || 'uye';
+        let h = '@' + clean;
+        let n = 1;
+        const taken = (x) => Object.values(allUsers).some((u) => (u.handle || '').toLowerCase() === x.toLowerCase());
+        while (taken(h) && n < 500) {
+          n += 1;
+          h = '@' + clean + n;
+        }
+        return h;
+      };
+
+      const saveNewProfile = (profileData) => {
+        setAllUsers((prev) => {
+          const updated = { ...prev, [profileData.uid]: profileData };
+          writeLocalStore(STORAGE_KEYS.USERS, updated);
+          return updated;
+        });
+        if (db) {
+          fbWrite(() => {
+            setDoc(userDocRef(profileData.uid), profileData, { merge: true }).catch(reportDbError);
+          });
+        }
+      };
+
+      const finishLogin = (profile, emailLower, fallbackName) => {
+        const assignSiteManager = FOUNDER_EMAILS.includes(emailLower);
+        const displayNameClean = profile?.displayName || fallbackName || 'w.kngl Üyesi';
+        const activeUserObj = {
+          uid: profile.uid,
+          email: emailLower,
+          displayName: displayNameClean,
+          isAnonymous: false
+        };
+        setUser(activeUserObj);
+        writeLocalStore(STORAGE_KEYS.ACTIVE_USER, activeUserObj);
+        if (assignSiteManager && !hasRole({ ...profile, email: emailLower }, 'site_manager')) {
+          const nextRoles = Array.from(new Set([...normalizeUserRoles(profile), 'site_manager']));
+          persistUserUpdate(profile.uid, { role: 'site_manager', roles: nextRoles, lastActiveAt: Date.now() });
+        }
+        return { assignSiteManager, displayNameClean };
+      };
+
       const handleEmailAuth = async (e) => {
         e.preventDefault();
         setAuthError('');
@@ -2065,15 +2306,9 @@
         const emailClean = authEmail.trim().toLowerCase();
 
         try {
-          if (authMode === 'register') {
-            const existingAccountByEmail = Object.values(allUsers).find(
-              (u) => (u.email || '').toLowerCase() === emailClean
-            );
-            if (existingAccountByEmail) {
-              setAuthMode('login');
-              throw { code: 'auth/email-already-in-use' };
-            }
+          if (!auth || !db) throw { code: 'auth/no-server' };
 
+          if (authMode === 'register') {
             if (authPassword.length < 6) throw { code: 'auth/weak-password' };
             const cleanName = authDisplayName.trim() || emailClean.split('@')[0];
             const rawHandle = authHandle.trim() || cleanName.toLowerCase().replace(/[^a-z0-9_]/g, '');
@@ -2082,209 +2317,98 @@
             const existingHandle = Object.values(allUsers).find(
               (u) => (u.handle || '').toLowerCase() === formattedHandle.toLowerCase()
             );
-            if (existingHandle) {
-              throw { code: 'auth/handle-taken' };
+            if (existingHandle) throw { code: 'auth/handle-taken' };
+
+            // Bu e-postayla eski bir hesap var mı?
+            const legacy = await findLegacyByEmail(emailClean).catch(() => []);
+            if (legacy.length > 0) {
+              setAuthMode('login');
+              throw { code: 'auth/email-already-in-use' };
             }
 
-            const assignSiteManager = FOUNDER_EMAILS.includes(emailClean);
-
-            let uid = `user_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`;
-            if (auth && db) {
-              try {
-                const cred = await createUserWithEmailAndPassword(auth, emailClean, authPassword);
-                uid = cred.user.uid;
-              } catch (fbErr) {
-                if (fbErr.code === 'auth/email-already-in-use') {
-                  setAuthMode('login');
-                  throw fbErr;
-                }
-              }
+            let cred;
+            try {
+              cred = await createUserWithEmailAndPassword(auth, emailClean, authPassword);
+            } catch (fbErr) {
+              if (fbErr.code === 'auth/email-already-in-use') setAuthMode('login');
+              throw fbErr;
             }
-
-            const profileData = {
-              uid,
-              email: emailClean,
-              password: authPassword,
-              displayName: cleanName,
-              handle: formattedHandle,
-              bio: assignSiteManager ? 'w.kngl Site Yöneticisi & Kurucu' : 'w.kngl üyesi',
-              location: 'Türkiye',
-              website: '',
-              avatarColor: assignSiteManager ? 'amber' : 'blue',
-              nickColor: 'white',
-              avatarUrl: '',
-              bannerUrl: '',
-              avatarZoom: 1,
-              avatarPosX: 50,
-              avatarPosY: 50,
-              bannerZoom: 1,
-              bannerPosX: 50,
-              bannerPosY: 50,
-              role: assignSiteManager ? 'site_manager' : 'member',
-              roles: assignSiteManager ? ['site_manager'] : [],
-              points: 100,
-              level: 1,
-              followers: [],
-              following: [],
-              unlockedEmojis: [],
-              customBadges: [],
-              customWheelHistory: {},
-              notificationsEnabled: true,
-              lastWheelSpin: 0,
-              subscriptionExpiresAt: 0,
-              autoRenewSub: true,
-              isBanned: false,
-              banReason: '',
-              timeoutUntil: 0,
-              timeoutReason: '',
-              joinedAt: Date.now(),
-              lastActiveAt: Date.now()
-            };
-
-            const activeUserObj = {
-              uid,
-              email: emailClean,
-              displayName: cleanName,
-              isAnonymous: false
-            };
-
-            setUser(activeUserObj);
-            writeLocalStore(STORAGE_KEYS.ACTIVE_USER, activeUserObj);
-
-            setAllUsers((prev) => {
-              const updated = { ...prev, [uid]: profileData };
-              writeLocalStore(STORAGE_KEYS.USERS, updated);
-              return updated;
-            });
-
-            if (db) { fbWrite(() => {
-              setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', uid), profileData, {
-                merge: true
-              }).catch(reportDbError);
-            }); }
-
+            const uid = cred.user.uid;
+            const profileData = buildNewProfile(uid, emailClean, cleanName, formattedHandle);
+            saveNewProfile(profileData);
+            const { assignSiteManager } = finishLogin(profileData, emailClean, cleanName);
             showToast(
               assignSiteManager
                 ? 'Hoş geldin Site Yöneticisi! (Sınırsız Puan & Sınırsız Seviye aktif)'
                 : 'Hesabın başarıyla oluşturuldu!'
             );
           } else {
-            let uid = null;
-            if (auth) {
-              try {
-                const cred = await signInWithEmailAndPassword(auth, emailClean, authPassword);
-                uid = cred.user.uid;
-              } catch {
-                // Yerel hesaplardan kontrol et
+            let cred = null;
+            let signErr = null;
+            try {
+              cred = await signInWithEmailAndPassword(auth, emailClean, authPassword);
+            } catch (e1) {
+              signErr = e1;
+            }
+
+            let profile = null;
+            if (cred) {
+              profile = await findProfileByAuthUid(cred.user.uid);
+              if (!profile) {
+                const legacy = await findLegacyByEmail(emailClean).catch(() => []);
+                if (legacy[0]) profile = stripPrivate(legacy[0]);
               }
-            }
-
-            const matchedLocal = Object.values(allUsers).find(
-              (u) => (u.email || '').toLowerCase() === emailClean
-            );
-
-            if (matchedLocal) {
-              if ((!matchedLocal.password && FOUNDER_EMAILS.includes(emailClean) && !uid) || (matchedLocal.password && matchedLocal.password !== authPassword)) {
-                throw { code: 'auth/wrong-password' };
-              }
-              uid = matchedLocal.uid;
-            }
-
-            if (!uid) {
-              throw { code: 'auth/user-not-found' };
-            }
-
-            const assignSiteManager = FOUNDER_EMAILS.includes(emailClean);
-            const displayNameClean =
-              matchedLocal?.displayName || emailClean.split('@')[0] || 'w.kngl Üyesi';
-
-            const activeUserObj = {
-              uid,
-              email: emailClean,
-              displayName: displayNameClean,
-              isAnonymous: false
-            };
-
-            setUser(activeUserObj);
-            writeLocalStore(STORAGE_KEYS.ACTIVE_USER, activeUserObj);
-
-            if (!matchedLocal) {
-              const fallbackProfile = {
-                uid,
-                email: emailClean,
-                password: authPassword,
-                displayName: displayNameClean,
-                handle: `@${displayNameClean.toLowerCase().replace(/[^a-z0-9_]/g, '') || 'uye'}`,
-                bio: assignSiteManager ? 'w.kngl Site Yöneticisi & Kurucu' : 'w.kngl üyesi',
-                location: 'Türkiye',
-                website: '',
-                avatarColor: assignSiteManager ? 'amber' : 'blue',
-                nickColor: 'white',
-                avatarUrl: '',
-                bannerUrl: '',
-                avatarZoom: 1,
-                avatarPosX: 50,
-                avatarPosY: 50,
-                bannerZoom: 1,
-                bannerPosX: 50,
-                bannerPosY: 50,
-                role: assignSiteManager ? 'site_manager' : 'member',
-                roles: assignSiteManager ? ['site_manager'] : [],
-                points: 100,
-                level: 1,
-                followers: [],
-                following: [],
-                unlockedEmojis: [],
-                customBadges: [],
-                customWheelHistory: {},
-                notificationsEnabled: true,
-                lastWheelSpin: 0,
-                subscriptionExpiresAt: 0,
-                autoRenewSub: true,
-                isBanned: false,
-                banReason: '',
-                timeoutUntil: 0,
-                timeoutReason: '',
-                joinedAt: Date.now(),
-                lastActiveAt: Date.now()
-              };
-              setAllUsers((prev) => {
-                const updated = { ...prev, [uid]: fallbackProfile };
-                writeLocalStore(STORAGE_KEYS.USERS, updated);
-                return updated;
-              });
-            } else if (assignSiteManager && !hasRole(matchedLocal, 'site_manager')) {
-              const nextRoles = Array.from(
-                new Set([...normalizeUserRoles(matchedLocal), 'site_manager'])
-              );
-              persistUserUpdate(uid, {
-                role: 'site_manager',
-                roles: nextRoles,
-                lastActiveAt: Date.now()
-              });
             } else {
-              persistUserUpdate(uid, { lastActiveAt: Date.now() });
+              const code = (signErr && signErr.code) || '';
+              if (/network|too-many-requests|user-disabled/.test(code)) throw signErr;
+              // Eski hesap: şifre hâlâ veritabanında duruyor olabilir → güvenli sisteme taşı
+              const legacy = await findLegacyByEmail(emailClean).catch(() => []);
+              const match = legacy.find((u) => u.password && u.password === authPassword);
+              if (!match) throw { code: 'auth/wrong-password' };
+              try {
+                cred = await createUserWithEmailAndPassword(auth, emailClean, authPassword);
+              } catch (e2) {
+                if (e2.code === 'auth/email-already-in-use') throw { code: 'auth/wrong-password' };
+                throw e2;
+              }
+              profile = stripPrivate(match);
             }
 
+            const authUid = cred.user.uid;
+            if (!profile) {
+              const baseName = emailClean.split('@')[0] || 'uye';
+              profile = buildNewProfile(authUid, emailClean, baseName, uniqueHandleFrom(baseName));
+              saveNewProfile(profile);
+            } else {
+              secureProfileDoc(profile.uid, authUid, emailClean);
+              persistUserUpdate(profile.uid, { lastActiveAt: Date.now() });
+            }
+
+            const { assignSiteManager, displayNameClean } = finishLogin(profile, emailClean, emailClean.split('@')[0]);
             showToast(
-              assignSiteManager
-                ? 'Site Yöneticisi olarak giriş yapıldı!'
-                : `Tekrar hoş geldin, ${displayNameClean}!`
+              assignSiteManager ? 'Site Yöneticisi olarak giriş yapıldı!' : `Tekrar hoş geldin, ${displayNameClean}!`
             );
           }
         } catch (err) {
-          if (err?.code === 'auth/weak-password') {
+          const c = (err && err.code) || '';
+          if (c === 'auth/weak-password') {
             setAuthError('Şifre en az 6 karakter olmalıdır.');
-          } else if (err?.code === 'auth/email-already-in-use') {
-            setAuthError(
-              'Bu e-posta adresiyle zaten bir hesap oluşturulmuş! Lütfen "Giriş Yap" bölümünden şifrenle giriş yap.'
-            );
-          } else if (err?.code === 'auth/handle-taken') {
+          } else if (c === 'auth/email-already-in-use') {
+            setAuthError('Bu e-posta adresiyle zaten bir hesap var! Lütfen "Giriş Yap" bölümünden şifrenle giriş yap.');
+          } else if (c === 'auth/handle-taken') {
             setAuthError('Bu @kullaniciadi başka bir üye tarafından alınmış. Farklı bir kullanıcı adı seç.');
-          } else if (err?.code === 'auth/wrong-password') {
+          } else if (c === 'auth/wrong-password' || c === 'auth/invalid-credential' || c === 'auth/user-not-found' || c === 'auth/invalid-login-credentials') {
             setAuthError('E-posta veya şifre hatalı.');
-          } else if (err?.code === 'auth/user-not-found') {
-            setAuthError('Bu e-posta ile kayıtlı hesap bulunamadı. Önce hesap oluştur.');
+          } else if (c === 'auth/invalid-email') {
+            setAuthError('E-posta adresi geçersiz.');
+          } else if (c === 'auth/too-many-requests') {
+            setAuthError('Çok fazla deneme yapıldı. Birkaç dakika sonra tekrar dene.');
+          } else if (c === 'auth/network-request-failed' || c === 'auth/no-server') {
+            setAuthError('Sunucuya bağlanılamadı. İnternetini kontrol edip tekrar dene.');
+          } else if (c === 'auth/operation-not-allowed') {
+            setAuthError('E-posta ile giriş şu an kapalı. Site yöneticisine haber ver.');
+          } else if (c === 'auth/user-disabled') {
+            setAuthError('Bu hesap devre dışı bırakılmış.');
           } else {
             setAuthError('Giriş işlemi tamamlanamadı. Bilgilerini kontrol et.');
           }
@@ -2293,98 +2417,34 @@
         }
       };
 
-      const completeGoogleAccountLogin = (emailRaw, nameRaw, photoUrl = '') => {
-        const emailLower = emailRaw.trim().toLowerCase();
-        const displayNameClean = nameRaw.trim() || emailLower.split('@')[0];
-        const assignSiteManager = FOUNDER_EMAILS.includes(emailLower);
+      const completeGoogleAccountLogin = async (emailRaw, nameRaw, photoUrl = '', authUid = null) => {
+        if (!authUid) return; // sahte Google girişi kapatıldı
+        const emailLower = String(emailRaw || '').trim().toLowerCase();
+        const displayNameClean = String(nameRaw || '').trim() || emailLower.split('@')[0] || 'uye';
 
-        const existingUser = Object.values(allUsers).find(
-          (u) => (u.email || '').toLowerCase() === emailLower
-        );
-
-        const uid =
-          existingUser?.uid ||
-          `google_${emailLower.replace(/[^a-z0-9]/g, '_')}_${Math.random().toString(36).substring(2, 5)}`;
-
-        const activeUserObj = {
-          uid,
-          email: emailLower,
-          displayName: existingUser?.displayName || displayNameClean,
-          photoURL: existingUser?.avatarUrl || photoUrl,
-          isAnonymous: false
-        };
-
-        setUser(activeUserObj);
-        writeLocalStore(STORAGE_KEYS.ACTIVE_USER, activeUserObj);
-
-        if (!existingUser) {
-          const gHandle = `@${displayNameClean.toLowerCase().replace(/[^a-z0-9_]/g, '') || 'uye'}`;
-          const profileData = {
-            uid,
-            email: emailLower,
-            displayName: displayNameClean,
-            handle: gHandle,
-            bio: assignSiteManager ? 'w.kngl Site Yöneticisi & Kurucu' : 'Google ile bağlandı',
-            location: 'Türkiye',
-            website: '',
-            avatarColor: assignSiteManager ? 'amber' : 'blue',
-            nickColor: 'white',
-            avatarUrl: photoUrl || '',
-            bannerUrl: '',
-            avatarZoom: 1,
-            avatarPosX: 50,
-            avatarPosY: 50,
-            bannerZoom: 1,
-            bannerPosX: 50,
-            bannerPosY: 50,
-            role: assignSiteManager ? 'site_manager' : 'member',
-            roles: assignSiteManager ? ['site_manager'] : [],
-            points: 100,
-            level: 1,
-            followers: [],
-            following: [],
-            unlockedEmojis: [],
-            customBadges: [],
-            customWheelHistory: {},
-            notificationsEnabled: true,
-            lastWheelSpin: 0,
-            subscriptionExpiresAt: 0,
-            autoRenewSub: true,
-            isBanned: false,
-            banReason: '',
-            timeoutUntil: 0,
-            timeoutReason: '',
-            joinedAt: Date.now(),
-            lastActiveAt: Date.now()
-          };
-          setAllUsers((prev) => {
-            const updated = { ...prev, [uid]: profileData };
-            writeLocalStore(STORAGE_KEYS.USERS, updated);
-            return updated;
-          });
-          if (db) { fbWrite(() => {
-            setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', uid), profileData, {
-              merge: true
-            }).catch(reportDbError);
-          }); }
-        } else if (assignSiteManager && !hasRole(existingUser, 'site_manager')) {
-          const nextRoles = Array.from(
-            new Set([...normalizeUserRoles(existingUser), 'site_manager'])
-          );
-          persistUserUpdate(uid, {
-            role: 'site_manager',
-            roles: nextRoles,
-            lastActiveAt: Date.now()
-          });
-        } else {
-          persistUserUpdate(uid, { lastActiveAt: Date.now() });
+        let profile = await findProfileByAuthUid(authUid);
+        if (!profile) {
+          const legacy = await findLegacyByEmail(emailLower).catch(() => []);
+          if (legacy[0]) profile = stripPrivate(legacy[0]);
         }
 
+        if (!profile) {
+          profile = buildNewProfile(authUid, emailLower, displayNameClean, uniqueHandleFrom(displayNameClean), {
+            avatarUrl: photoUrl || '',
+            bio: FOUNDER_EMAILS.includes(emailLower) ? 'w.kngl Site Yöneticisi & Kurucu' : 'Google ile bağlandı'
+          });
+          saveNewProfile(profile);
+        } else {
+          secureProfileDoc(profile.uid, authUid, emailLower);
+          persistUserUpdate(profile.uid, { lastActiveAt: Date.now() });
+        }
+
+        const { assignSiteManager } = finishLogin(profile, emailLower, displayNameClean);
         setShowGoogleSimModal(false);
         showToast(
           assignSiteManager
             ? 'Google ile Site Yöneticisi girişi yapıldı! (Sınırsız Puan & Sınırsız Seviye)'
-            : `${displayNameClean} Google hesabıyla giriş yapıldı!`
+            : `${profile.displayName || displayNameClean} Google hesabıyla giriş yapıldı!`
         );
       };
 
@@ -2669,20 +2729,33 @@
             const provider = new GoogleAuthProvider();
             const res = await signInWithPopup(auth, provider);
             if (res?.user?.email) {
-              completeGoogleAccountLogin(
+              await completeGoogleAccountLogin(
                 res.user.email,
                 res.user.displayName || res.user.email.split('@')[0],
-                res.user.photoURL || ''
+                res.user.photoURL || '',
+                res.user.uid
               );
               return;
             }
-          } catch {
-            // Popup engellendiyse manuel Google ekranını aç
+          } catch (gErr) {
+            const gc = (gErr && gErr.code) || '';
+            if (gc === 'auth/popup-closed-by-user' || gc === 'auth/cancelled-popup-request') {
+              setAuthError('Google girişi iptal edildi.');
+            } else if (gc === 'auth/popup-blocked') {
+              setAuthError('Google penceresi engellendi. Tarayıcıda açılır pencerelere izin verip tekrar dene.');
+            } else if (gc === 'auth/unauthorized-domain') {
+              setAuthError('Bu site adresi Firebase\'de izinli değil. Site yöneticisine haber ver.');
+            } else if (gc === 'auth/account-exists-with-different-credential') {
+              setAuthError('Bu e-posta başka bir giriş yöntemiyle kayıtlı. E-posta ve şifrenle giriş yap.');
+            } else {
+              setAuthError('Google ile giriş yapılamadı. Tekrar dene veya e-posta ile giriş yap.');
+            }
+            return;
           } finally {
             setAuthBusy(false);
           }
         }
-        setShowGoogleSimModal(true);
+        setAuthError('Google ile giriş şu an kullanılamıyor.');
       };
 
       const handleSignOut = async () => {
@@ -3219,16 +3292,32 @@
           showToast('Yeni şifreler eşleşmiyor.');
           return;
         }
-        if (currentProfile.password && currentPwdInput !== currentProfile.password) {
-          showToast('Mevcut şifren hatalı!');
+        const fbUser = auth && auth.currentUser;
+        const hasPwdLogin =
+          fbUser && !fbUser.isAnonymous && fbUser.email && (fbUser.providerData || []).some((pd) => pd.providerId === 'password');
+        if (!hasPwdLogin) {
+          showToast(
+            fbUser && !fbUser.isAnonymous
+              ? 'Google ile giriş yapan hesapların şifresi Google hesabından yönetilir.'
+              : 'Şifre değiştirmek için çıkış yapıp e-posta ve şifrenle yeniden giriş yap.'
+          );
           return;
         }
-        if (auth?.currentUser && !auth.currentUser.isAnonymous) {
-          try {
-            await updatePassword(auth.currentUser, newPwdInput);
-          } catch {}
+        try {
+          const credential = EmailAuthProvider.credential(fbUser.email, currentPwdInput);
+          await reauthenticateWithCredential(fbUser, credential);
+          await updatePassword(fbUser, newPwdInput);
+        } catch (pwErr) {
+          const pc = (pwErr && pwErr.code) || '';
+          if (pc === 'auth/wrong-password' || pc === 'auth/invalid-credential' || pc === 'auth/invalid-login-credentials') {
+            showToast('Mevcut şifren hatalı!');
+          } else if (pc === 'auth/too-many-requests') {
+            showToast('Çok fazla deneme yapıldı. Birkaç dakika sonra tekrar dene.');
+          } else {
+            showToast('Şifre değiştirilemedi. Tekrar dene.');
+          }
+          return;
         }
-        persistUserUpdate(user.uid, { password: newPwdInput });
         setCurrentPwdInput('');
         setNewPwdInput('');
         setConfirmPwdInput('');
@@ -6479,6 +6568,26 @@
                     </div>
                   )}
 
+                  {settingsSection === 'security' && isSiteManager && (
+                    <div className="p-4 rounded-2xl bg-[#16181c] border border-amber-500/40 space-y-2.5 mb-4">
+                      <h3 className="font-extrabold text-sm text-white">Eski Şifreleri Güvenli Sisteme Taşı</h3>
+                      <p className="text-xs text-[#71767b] leading-relaxed">
+                        Veritabanında açıkta duran eski şifreleri Firebase&apos;in güvenli giriş sistemine taşır ve
+                        veritabanından siler. Üyeler aynı e-posta ve şifreyle girmeye devam eder. Bir kez basman yeterli.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleMigrateAllPasswords}
+                        disabled={migrateBusy}
+                        className="w-full py-2 rounded-full bg-amber-400 hover:bg-amber-300 text-black font-extrabold text-xs disabled:opacity-60"
+                      >
+                        {migrateBusy ? 'Taşınıyor, sayfayı kapatma...' : 'Şifreleri Güvenli Sisteme Taşı'}
+                      </button>
+                      {migrateResult && (
+                        <pre className="text-[11px] text-[#e7e9ea] bg-black border border-[#2f3336] rounded-xl p-3 whitespace-pre-wrap">{migrateResult}</pre>
+                      )}
+                    </div>
+                  )}
                   {settingsSection === 'security' && (
                     <form
                       onSubmit={handleChangePassword}
