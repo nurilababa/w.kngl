@@ -1748,13 +1748,14 @@
       };
 
       useEffect(() => {
-        if (!user || user.isAnonymous || !currentProfile) return;
-        persistUserUpdate(user.uid, { lastActiveAt: Date.now() });
+        if (!user || user.isAnonymous || !currentProfile || !authReady) return;
+        const realSession = () => !auth || (auth.currentUser && !auth.currentUser.isAnonymous);
+        if (realSession()) persistUserUpdate(user.uid, { lastActiveAt: Date.now() });
         const hb = setInterval(() => {
-          persistUserUpdate(user.uid, { lastActiveAt: Date.now() });
+          if (realSession()) persistUserUpdate(user.uid, { lastActiveAt: Date.now() });
         }, 45000);
         return () => clearInterval(hb);
-      }, [user?.uid]);
+      }, [user?.uid, authReady]);
 
       const sendUserNotification = (targetUid, type, message, extraData = {}) => {
         if (!targetUid) return;
