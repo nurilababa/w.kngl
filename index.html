@@ -2565,7 +2565,7 @@
       const canPublishAnnouncements = isSiteManager || isYetkili || isMod;
 
       // ===== CANLI YAYIN + TOPLULUK YAYINI =====
-      const canStream = isSiteManager || hasRole(currentProfile, 'yayin_yetkisi');
+      const canStream = isSiteManager || isYonetici || hasRole(currentProfile, 'yayin_yetkisi');
       const [liveStream, setLiveStream] = useState(null);
       const [showStreamModal, setShowStreamModal] = useState(null);
       const [streamLinkInput, setStreamLinkInput] = useState('');
