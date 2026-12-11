@@ -129,7 +129,16 @@
       Plus,
       ArrowDown,
       BadgeCheck,
-      Shield
+      Shield,
+      Mic,
+      MicOff,
+      Hand,
+      Headphones,
+      Users,
+      Tv,
+      Minimize2,
+      Volume2,
+      UserMinus
     } from 'lucide-react';
 
     // ============================================================================
@@ -430,8 +439,16 @@
         badgeClass: 'bg-purple-500/20 border-purple-500/40 text-purple-300',
         icon: Trophy,
         iconClass: 'text-purple-300'
+      },
+      yayin_yetkisi: {
+        label: 'Yayın Yetkisi',
+        badgeClass: 'bg-red-600/25 border-red-500/50 text-red-300',
+        icon: Radio,
+        iconClass: 'text-red-400'
       }
     };
+    // Bu roller sadece canlı sohbette görünür ve sadece orada yetki verir
+    const LIVECHAT_ONLY_ROLES = ['yayin_yetkisi'];
 
     const NORMAL_EMOJIS = ['🔥', '🚀', '😂', '❤️', '🎮', '💻', '⚡', '🎯', '✨', '👏'];
 
@@ -969,6 +986,868 @@
           </div>
         </div>
       );
+    }
+
+    // ===================== CANLI YAYIN (Kick / Twitch / YouTube gömme) =====================
+    // Görüntüyü Kick/Twitch/YouTube taşır; izleyici sayısı sınırsız ve ücretsizdir.
+    const STREAM_PLATFORM_LABELS = { kick: 'Kick', twitch: 'Twitch', youtube: 'YouTube' };
+
+    function parseStreamUrl(raw) {
+      const s = String(raw || '').trim();
+      if (!s) return null;
+      let u = s;
+      if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+      let url;
+      try {
+        url = new URL(u);
+      } catch (e) {
+        return null;
+      }
+      const host = url.hostname.toLowerCase().replace(/^(www\.|m\.)/, '');
+      const parts = url.pathname.split('/').filter(Boolean);
+      if (host === 'kick.com' || host === 'player.kick.com') {
+        const ch = parts[0] || '';
+        if (/^[A-Za-z0-9_-]{2,40}$/.test(ch)) return { platform: 'kick', channel: ch.toLowerCase() };
+        return null;
+      }
+      if (host === 'twitch.tv' || host === 'player.twitch.tv') {
+        const ch = host === 'player.twitch.tv' ? url.searchParams.get('channel') || '' : parts[0] || '';
+        if (/^[A-Za-z0-9_]{3,25}$/.test(ch)) return { platform: 'twitch', channel: ch.toLowerCase() };
+        return null;
+      }
+      let videoId = '';
+      let channelId = '';
+      if (host === 'youtu.be') {
+        videoId = parts[0] || '';
+      } else if (host === 'youtube.com' || host === 'music.youtube.com') {
+        if (url.searchParams.get('v')) videoId = url.searchParams.get('v');
+        else if (['live', 'embed', 'shorts', 'v'].includes(parts[0]) && parts[1] && parts[1] !== 'live_stream') videoId = parts[1];
+        else if (parts[0] === 'embed' && parts[1] === 'live_stream') channelId = url.searchParams.get('channel') || '';
+        else if (parts[0] === 'channel' && parts[1]) channelId = parts[1];
+      }
+      if (/^[A-Za-z0-9_-]{11}$/.test(videoId)) return { platform: 'youtube', videoId };
+      if (/^UC[A-Za-z0-9_-]{20,24}$/.test(channelId)) return { platform: 'youtube', channelId };
+      return null;
+    }
+
+    function getStreamEmbedUrl(st) {
+      if (!st || !st.platform) return '';
+      if (st.platform === 'kick' && st.channel) {
+        return 'https://player.kick.com/' + encodeURIComponent(st.channel) + '?autoplay=true&muted=true';
+      }
+      if (st.platform === 'twitch' && st.channel) {
+        return (
+          'https://player.twitch.tv/?channel=' +
+          encodeURIComponent(st.channel) +
+          '&parent=' +
+          encodeURIComponent(window.location.hostname || 'localhost') +
+          '&autoplay=true&muted=true'
+        );
+      }
+      if (st.platform === 'youtube' && st.videoId) {
+        return 'https://www.youtube.com/embed/' + encodeURIComponent(st.videoId) + '?autoplay=1&mute=1&playsinline=1';
+      }
+      if (st.platform === 'youtube' && st.channelId) {
+        return 'https://www.youtube.com/embed/live_stream?channel=' + encodeURIComponent(st.channelId) + '&autoplay=1&mute=1';
+      }
+      return '';
+    }
+
+    // ===================== TOPLULUK YAYINI (sesli oda, WebRTC) =====================
+    // Ses doğrudan yayıncının cihazından dinleyicilere gider (sunucu gerekmez).
+    // Yayıncının internet hızı dinleyici sayısını sınırlar.
+    const VOICE_MAX_LISTENERS = 40;
+    const VOICE_MAX_SPEAKERS = 5;
+    const VOICE_STALE_MS = 3 * 60 * 1000;
+    // İleride bağlantı sorunları için buraya TURN sunucusu eklenebilir:
+    // { urls: 'turn:...', username: '...', credential: '...' }
+    const VOICE_ICE_SERVERS = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+    const VOICE_MIC_OPTIONS = { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
+
+    const voicePointerRef = () => doc(db, 'artifacts', appId, 'public', 'data', 'config', 'community_voice');
+    const voiceRoomRef = (roomId) => doc(db, 'artifacts', appId, 'public', 'data', 'voice_rooms', roomId);
+    const voicePeerRef = (roomId, uid) => doc(db, 'artifacts', appId, 'public', 'data', 'voice_peers', roomId + '_' + uid);
+    const voicePeersCol = () => collection(db, 'artifacts', appId, 'public', 'data', 'voice_peers');
+
+    function waitIceComplete(pc, ms = 3000) {
+      if (pc.iceGatheringState === 'complete') return Promise.resolve();
+      return new Promise((resolve) => {
+        let finished = false;
+        const done = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          pc.removeEventListener('icegatheringstatechange', check);
+          resolve();
+        };
+        const check = () => {
+          if (pc.iceGatheringState === 'complete') done();
+        };
+        const timer = setTimeout(done, ms);
+        pc.addEventListener('icegatheringstatechange', check);
+      });
+    }
+
+    const VOICE_IDLE_STATE = {
+      pointer: null,
+      room: null,
+      mode: 'idle',
+      roomId: null,
+      connecting: false,
+      connected: false,
+      myRequest: 'none',
+      micOn: false,
+      micStarted: false,
+      hostMuted: false,
+      peers: [],
+      needsAudioUnlock: false,
+      error: ''
+    };
+
+    class VoiceRoomController {
+      constructor(onState, toast) {
+        this.onState = onState;
+        this.toast = toast || (() => {});
+        this.s = { ...VOICE_IDLE_STATE };
+        this.me = null;
+        this.unsubPointer = null;
+        this.unsubRoom = null;
+        this.unsubPeers = null;
+        this.unsubMyPeer = null;
+        this.ctx = null;
+        this.micStream = null;
+        this.hostMicGain = null;
+        this.listenerMix = null;
+        this.conns = new Map();
+        this.speakers = new Map();
+        this.speakerMixes = new Map();
+        this.pingTimer = null;
+        this.pc = null;
+        this.transceiver = null;
+        this.audioEl = null;
+        this.joinNonce = null;
+        this.offerTimer = null;
+        this.connectTimer = null;
+        this.onPageHide = () => {
+          try {
+            if (this.s.mode === 'host') this.endRoom();
+            else if (this.s.mode === 'listener') this.leave();
+          } catch (e) {}
+        };
+      }
+
+      set(patch) {
+        this.s = { ...this.s, ...patch };
+        this.onState(this.s);
+      }
+
+      // ---------- herkes: yayın var mı? ----------
+      watch() {
+        if (!db || this.unsubPointer) return;
+        this.unsubPointer = onSnapshot(
+          voicePointerRef(),
+          (snap) => {
+            const p = snap.exists() ? snap.data() : null;
+            this.set({ pointer: p });
+            if (this.s.mode !== 'idle' && (!p || !p.active || p.roomId !== this.s.roomId)) {
+              if (this.s.mode === 'host') {
+                this.cleanupHost();
+                this.toast('Topluluk yayını bir yetkili tarafından kapatıldı.');
+              } else {
+                this.cleanupListener();
+                this.toast('Topluluk yayını sona erdi.');
+              }
+            }
+          },
+          (e) => reportDbError(e)
+        );
+      }
+
+      unwatch() {
+        if (this.unsubPointer) {
+          this.unsubPointer();
+          this.unsubPointer = null;
+        }
+      }
+
+      // ---------- YAYINCI ----------
+      async startRoom(me, title) {
+        if (!db || this.s.mode !== 'idle') return false;
+        const p = this.s.pointer;
+        if (p && p.active && p.hostUid !== me.uid) {
+          let stale = false;
+          try {
+            const r = await getDocFromServer(voiceRoomRef(p.roomId));
+            stale = !r.exists() || !!r.data().ended || serverNow() - (r.data().hostPingAt || 0) > VOICE_STALE_MS;
+          } catch (e) {
+            stale = false;
+          }
+          if (!stale) {
+            this.toast('Şu an başka bir topluluk yayını açık. Önce o bitmeli.');
+            return false;
+          }
+        }
+        let mic;
+        try {
+          mic = await navigator.mediaDevices.getUserMedia(VOICE_MIC_OPTIONS);
+        } catch (e) {
+          this.toast('Mikrofon izni verilmedi. Tarayıcıdan mikrofona izin verip tekrar dene.');
+          return false;
+        }
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        this.ctx = new Ctx();
+        try {
+          await this.ctx.resume();
+        } catch (e) {}
+        this.micStream = mic;
+        const src = this.ctx.createMediaStreamSource(mic);
+        this.hostMicGain = this.ctx.createGain();
+        src.connect(this.hostMicGain);
+        this.listenerMix = this.ctx.createMediaStreamDestination();
+        this.hostMicGain.connect(this.listenerMix);
+        this.conns = new Map();
+        this.speakers = new Map();
+        this.speakerMixes = new Map();
+        this.me = me;
+        const roomId = 'vr_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+        this.set({
+          ...VOICE_IDLE_STATE,
+          pointer: this.s.pointer,
+          mode: 'host',
+          roomId,
+          connected: true,
+          micOn: true,
+          micStarted: true,
+          room: { title, hostUid: me.uid, hostName: me.name, speakers: [], listenerCount: 0 }
+        });
+        try {
+          await ensureFbAuth();
+          await setDoc(voiceRoomRef(roomId), {
+            roomId,
+            title,
+            hostUid: me.uid,
+            hostName: me.name,
+            speakers: [],
+            listenerCount: 0,
+            hostMuted: false,
+            ended: false,
+            hostPingAt: serverNow(),
+            startedAt: serverNow()
+          });
+          await setDoc(voicePointerRef(), {
+            active: true,
+            roomId,
+            title,
+            hostUid: me.uid,
+            hostName: me.name,
+            startedAt: serverNow()
+          });
+        } catch (e) {
+          reportDbError(e);
+          this.cleanupHost();
+          this.toast('Topluluk yayını başlatılamadı.');
+          return false;
+        }
+        this.unsubPeers = onSnapshot(
+          query(voicePeersCol(), where('roomId', '==', roomId)),
+          (snap) => this.onHostPeers(snap),
+          (e) => reportDbError(e)
+        );
+        this.pingTimer = setInterval(() => this.hostPing(), 60000);
+        window.addEventListener('pagehide', this.onPageHide);
+        return true;
+      }
+
+      hostPing() {
+        if (this.s.mode !== 'host') return;
+        const count = Array.from(this.conns.values()).filter((c) => c.connected).length;
+        setDoc(voiceRoomRef(this.s.roomId), { hostPingAt: serverNow(), listenerCount: count }, { merge: true }).catch(reportDbError);
+      }
+
+      onHostPeers(snap) {
+        if (this.s.mode !== 'host') return;
+        const seen = new Set();
+        snap.forEach((d) => {
+          const data = d.data() || {};
+          const uid = data.uid;
+          if (!uid || (this.me && uid === this.me.uid)) return;
+          seen.add(uid);
+          let c = this.conns.get(uid);
+          if (data.left) {
+            if (c) this.closeConn(uid);
+            return;
+          }
+          if (!c || c.nonce !== data.joinNonce) {
+            if (c) this.closeConn(uid);
+            if (this.conns.size >= VOICE_MAX_LISTENERS) {
+              if (!data.full) setDoc(d.ref, { full: true }, { merge: true }).catch(() => {});
+              return;
+            }
+            this.createConn(uid, data);
+            c = this.conns.get(uid);
+          }
+          c.name = data.name || 'Üye';
+          c.request = data.request || 'none';
+          if (data.answer && data.answerNonce === c.nonce && !c.answered) {
+            if (c.offered) {
+              c.answered = true;
+              c.pc.setRemoteDescription({ type: 'answer', sdp: data.answer }).catch((e) => console.warn('[Voice] answer', e));
+            } else {
+              c.pendingAnswer = data.answer;
+            }
+          }
+        });
+        Array.from(this.conns.keys()).forEach((uid) => {
+          if (!seen.has(uid)) this.closeConn(uid);
+        });
+        this.emitPeers();
+      }
+
+      outTrackFor(uid) {
+        const mix = this.speakerMixes.get(uid) || this.listenerMix;
+        return mix ? mix.stream.getAudioTracks()[0] : null;
+      }
+
+      async createConn(uid, data) {
+        const pc = new RTCPeerConnection({ iceServers: VOICE_ICE_SERVERS });
+        const c = {
+          uid,
+          name: data.name || 'Üye',
+          nonce: data.joinNonce,
+          pc,
+          transceiver: null,
+          offered: false,
+          answered: false,
+          pendingAnswer: null,
+          connected: false,
+          remoteTrack: null,
+          gain: null,
+          keepEl: null,
+          request: data.request || 'none'
+        };
+        this.conns.set(uid, c);
+        c.transceiver = pc.addTransceiver(this.outTrackFor(uid), { direction: 'sendrecv' });
+        pc.ontrack = (ev) => {
+          c.remoteTrack = ev.track;
+          if (this.speakers.has(uid)) this.rebuildGraph();
+        };
+        pc.onconnectionstatechange = () => {
+          c.connected = pc.connectionState === 'connected';
+          this.emitPeers();
+        };
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          await waitIceComplete(pc);
+          if (this.conns.get(uid) !== c || this.s.mode !== 'host') return;
+          c.offered = true;
+          if (c.pendingAnswer && !c.answered) {
+            c.answered = true;
+            pc.setRemoteDescription({ type: 'answer', sdp: c.pendingAnswer }).catch(() => {});
+          }
+          await setDoc(voicePeerRef(this.s.roomId, uid), { offer: pc.localDescription.sdp, offerNonce: c.nonce, full: false }, { merge: true });
+        } catch (e) {
+          console.warn('[Voice] offer', e);
+        }
+      }
+
+      closeConn(uid) {
+        const c = this.conns.get(uid);
+        if (!c) return;
+        this.conns.delete(uid);
+        try {
+          c.pc.close();
+        } catch (e) {}
+        if (c.keepEl) {
+          try {
+            c.keepEl.pause();
+            c.keepEl.srcObject = null;
+          } catch (e) {}
+        }
+        if (c.gain) {
+          try {
+            c.gain.disconnect();
+          } catch (e) {}
+        }
+        if (this.speakers.has(uid)) {
+          this.speakers.delete(uid);
+          this.syncSpeakers();
+          this.rebuildGraph();
+        }
+      }
+
+      // Sesleri karıştır: dinleyiciler yayıncı + konuşmacıları duyar,
+      // her konuşmacı kendi sesi hariç herkesi duyar.
+      rebuildGraph() {
+        if (!this.ctx || !this.hostMicGain) return;
+        const ctx = this.ctx;
+        try {
+          this.hostMicGain.disconnect();
+        } catch (e) {}
+        this.conns.forEach((c, uid) => {
+          if (c.gain) {
+            try {
+              c.gain.disconnect();
+            } catch (e) {}
+          }
+          const isSpk = this.speakers.has(uid);
+          if (isSpk && c.remoteTrack && !c.gain) {
+            const ms = new MediaStream([c.remoteTrack]);
+            const el = new Audio();
+            el.srcObject = ms;
+            c.keepEl = el;
+            const srcNode = ctx.createMediaStreamSource(ms);
+            c.gain = ctx.createGain();
+            srcNode.connect(c.gain);
+          }
+          if (c.keepEl) {
+            c.keepEl.muted = !isSpk;
+            c.keepEl.play().catch(() => {});
+          }
+        });
+        Array.from(this.speakerMixes.keys()).forEach((u) => {
+          if (!this.speakers.has(u)) this.speakerMixes.delete(u);
+        });
+        this.speakers.forEach((_, u) => {
+          if (!this.speakerMixes.has(u)) this.speakerMixes.set(u, ctx.createMediaStreamDestination());
+        });
+        this.hostMicGain.connect(this.listenerMix);
+        this.speakerMixes.forEach((mix) => this.hostMicGain.connect(mix));
+        this.speakers.forEach((_, u) => {
+          const c = this.conns.get(u);
+          if (!c || !c.gain) return;
+          c.gain.connect(this.listenerMix);
+          this.speakerMixes.forEach((mix, other) => {
+            if (other !== u) c.gain.connect(mix);
+          });
+        });
+        this.conns.forEach((c, uid) => {
+          const t = this.outTrackFor(uid);
+          if (c.transceiver && t && c.transceiver.sender.track !== t) {
+            c.transceiver.sender.replaceTrack(t).catch(() => {});
+          }
+        });
+      }
+
+      syncSpeakers() {
+        const list = Array.from(this.speakers.entries()).map(([uid, name]) => ({ uid, name }));
+        this.set({ room: { ...(this.s.room || {}), speakers: list } });
+        if (this.s.mode === 'host') {
+          setDoc(voiceRoomRef(this.s.roomId), { speakers: list }, { merge: true }).catch(reportDbError);
+        }
+      }
+
+      emitPeers() {
+        const order = { pending: 0 };
+        const peers = Array.from(this.conns.values()).map((c) => ({
+          uid: c.uid,
+          name: c.name,
+          request: c.request,
+          connected: c.connected,
+          isSpeaker: this.speakers.has(c.uid)
+        }));
+        peers.sort((a, b) => {
+          const ra = a.request === 'pending' ? 0 : a.isSpeaker ? 1 : 2;
+          const rb = b.request === 'pending' ? 0 : b.isSpeaker ? 1 : 2;
+          return ra - rb || a.name.localeCompare(b.name, 'tr');
+        });
+        const listenerCount = peers.filter((p) => p.connected).length;
+        this.set({ peers, room: { ...(this.s.room || {}), listenerCount } });
+      }
+
+      approve(uid) {
+        if (this.s.mode !== 'host') return;
+        const c = this.conns.get(uid);
+        if (!c) return;
+        if (this.speakers.size >= VOICE_MAX_SPEAKERS) {
+          this.toast('Aynı anda en fazla ' + VOICE_MAX_SPEAKERS + ' kişi konuşabilir.');
+          return;
+        }
+        this.speakers.set(uid, c.name);
+        c.request = 'approved';
+        setDoc(voicePeerRef(this.s.roomId, uid), { request: 'approved' }, { merge: true }).catch(reportDbError);
+        this.syncSpeakers();
+        this.rebuildGraph();
+        this.emitPeers();
+      }
+
+      reject(uid) {
+        if (this.s.mode !== 'host') return;
+        const c = this.conns.get(uid);
+        if (c) c.request = 'rejected';
+        setDoc(voicePeerRef(this.s.roomId, uid), { request: 'rejected' }, { merge: true }).catch(reportDbError);
+        this.emitPeers();
+      }
+
+      removeSpeaker(uid) {
+        if (this.s.mode !== 'host') return;
+        const c = this.conns.get(uid);
+        if (c) c.request = 'none';
+        this.speakers.delete(uid);
+        setDoc(voicePeerRef(this.s.roomId, uid), { request: 'none' }, { merge: true }).catch(reportDbError);
+        this.syncSpeakers();
+        this.rebuildGraph();
+        this.emitPeers();
+      }
+
+      kick(uid) {
+        if (this.s.mode !== 'host') return;
+        const roomId = this.s.roomId;
+        this.closeConn(uid);
+        deleteDoc(voicePeerRef(roomId, uid)).catch(reportDbError);
+        this.emitPeers();
+      }
+
+      toggleHostMic() {
+        if (this.s.mode !== 'host' || !this.micStream) return;
+        const t = this.micStream.getAudioTracks()[0];
+        if (!t) return;
+        t.enabled = !t.enabled;
+        this.set({ micOn: t.enabled, hostMuted: !t.enabled });
+        setDoc(voiceRoomRef(this.s.roomId), { hostMuted: !t.enabled }, { merge: true }).catch(reportDbError);
+      }
+
+      endRoom() {
+        if (this.s.mode !== 'host') return;
+        const roomId = this.s.roomId;
+        const uids = Array.from(this.conns.keys());
+        this.cleanupHost();
+        if (!db) return;
+        setDoc(voicePointerRef(), { active: false, endedAt: serverNow(), roomId }, { merge: true }).catch(() => {});
+        setDoc(voiceRoomRef(roomId), { ended: true }, { merge: true }).catch(() => {});
+        uids.forEach((u) => deleteDoc(voicePeerRef(roomId, u)).catch(() => {}));
+      }
+
+      cleanupHost() {
+        if (this.unsubPeers) {
+          this.unsubPeers();
+          this.unsubPeers = null;
+        }
+        if (this.pingTimer) {
+          clearInterval(this.pingTimer);
+          this.pingTimer = null;
+        }
+        this.conns.forEach((c) => {
+          try {
+            c.pc.close();
+          } catch (e) {}
+          if (c.keepEl) {
+            try {
+              c.keepEl.pause();
+              c.keepEl.srcObject = null;
+            } catch (e) {}
+          }
+        });
+        this.conns = new Map();
+        this.speakers = new Map();
+        this.speakerMixes = new Map();
+        if (this.micStream) this.micStream.getTracks().forEach((t) => t.stop());
+        this.micStream = null;
+        if (this.ctx) {
+          try {
+            this.ctx.close();
+          } catch (e) {}
+        }
+        this.ctx = null;
+        this.hostMicGain = null;
+        this.listenerMix = null;
+        window.removeEventListener('pagehide', this.onPageHide);
+        this.set({ ...VOICE_IDLE_STATE, pointer: this.s.pointer });
+      }
+
+      // Yetkili kapatma ya da yarıda kalmış yayını kapatma
+      forceEndPointer() {
+        if (this.s.mode === 'host') {
+          this.endRoom();
+          return;
+        }
+        const p = this.s.pointer;
+        if (!p || !db) return;
+        setDoc(voicePointerRef(), { active: false, endedAt: serverNow() }, { merge: true }).catch(reportDbError);
+        if (p.roomId) setDoc(voiceRoomRef(p.roomId), { ended: true }, { merge: true }).catch(() => {});
+      }
+
+      // ---------- DİNLEYİCİ ----------
+      async join(me) {
+        const p = this.s.pointer;
+        if (!db || !p || !p.active || this.s.mode !== 'idle') return;
+        if (p.hostUid === me.uid) {
+          this.toast('Bu yayını sen açmışsın. Yeniden başlat ya da bitir.');
+          return;
+        }
+        this.me = me;
+        const roomId = p.roomId;
+        const el = document.createElement('audio');
+        el.autoplay = true;
+        el.setAttribute('playsinline', '');
+        el.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:0;bottom:0;';
+        document.body.appendChild(el);
+        this.audioEl = el;
+        this.joinNonce = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+        this.set({
+          ...VOICE_IDLE_STATE,
+          pointer: p,
+          mode: 'listener',
+          roomId,
+          connecting: true,
+          room: { title: p.title, hostUid: p.hostUid, hostName: p.hostName, speakers: [] }
+        });
+        window.addEventListener('pagehide', this.onPageHide);
+        try {
+          await ensureFbAuth();
+          await setDoc(voicePeerRef(roomId, me.uid), {
+            roomId,
+            uid: me.uid,
+            name: me.name,
+            joinNonce: this.joinNonce,
+            joinedAt: serverNow(),
+            request: 'none',
+            left: false,
+            full: false
+          });
+        } catch (e) {
+          reportDbError(e);
+          this.toast('Topluluk yayınına katılınamadı.');
+          this.cleanupListener();
+          return;
+        }
+        if (this.s.mode !== 'listener' || this.s.roomId !== roomId) return;
+        this.unsubMyPeer = onSnapshot(
+          voicePeerRef(roomId, me.uid),
+          (snap) => this.onMyPeer(snap, roomId),
+          (e) => reportDbError(e)
+        );
+        this.unsubRoom = onSnapshot(
+          voiceRoomRef(roomId),
+          (snap) => {
+            if (!snap.exists()) return;
+            const r = snap.data();
+            this.set({ room: { ...(this.s.room || {}), ...r }, hostMuted: !!r.hostMuted });
+          },
+          () => {}
+        );
+        this.armOfferTimeout(roomId);
+      }
+
+      armOfferTimeout(roomId) {
+        clearTimeout(this.offerTimer);
+        this.offerTimer = setTimeout(async () => {
+          if (this.s.mode !== 'listener' || this.s.roomId !== roomId || this.pc) return;
+          let stale = false;
+          try {
+            const r = await getDocFromServer(voiceRoomRef(roomId));
+            stale = !r.exists() || !!r.data().ended || serverNow() - (r.data().hostPingAt || 0) > VOICE_STALE_MS;
+          } catch (e) {}
+          if (this.s.mode !== 'listener' || this.s.roomId !== roomId || this.pc) return;
+          if (stale) {
+            if (this.s.pointer && this.s.pointer.roomId === roomId) {
+              setDoc(voicePointerRef(), { active: false, endedAt: serverNow() }, { merge: true }).catch(() => {});
+            }
+            this.toast('Bu topluluk yayını artık açık değil.');
+            this.leave();
+          } else {
+            this.set({ connecting: false, error: 'Yayıncıya bağlanılamadı. Tekrar dene.' });
+          }
+        }, 15000);
+      }
+
+      onMyPeer(snap, roomId) {
+        if (this.s.mode !== 'listener' || this.s.roomId !== roomId) return;
+        if (!snap.exists()) {
+          setTimeout(() => {
+            if (this.s.mode !== 'listener' || this.s.roomId !== roomId) return;
+            const p = this.s.pointer;
+            const stillLive = p && p.active && p.roomId === roomId;
+            this.cleanupListener();
+            this.toast(stillLive ? 'Yayıncı seni topluluk yayınından çıkardı.' : 'Topluluk yayını sona erdi.');
+          }, 1200);
+          return;
+        }
+        const d = snap.data() || {};
+        if (d.full) {
+          this.toast('Topluluk yayını dolu. Biraz sonra tekrar dene.');
+          this.leave();
+          return;
+        }
+        if (d.offer && d.offerNonce === this.joinNonce && !this.pc) this.answerOffer(d.offer, roomId);
+        const req = d.request || 'none';
+        if (req !== this.s.myRequest) {
+          const prev = this.s.myRequest;
+          this.set({ myRequest: req });
+          if (req === 'approved' && prev !== 'approved') {
+            this.toast('Konuşma isteğin onaylandı! Konuşmak için "Mikrofonu Aç"a bas.');
+          } else if (prev === 'approved' && req !== 'approved') {
+            this.stopMic();
+            this.toast('Konuşmacılıktan çıkarıldın, artık dinleyicisin.');
+          } else if (req === 'rejected' && prev === 'pending') {
+            this.toast('Konuşma isteğin reddedildi.');
+          }
+        }
+      }
+
+      async answerOffer(sdp, roomId) {
+        const pc = new RTCPeerConnection({ iceServers: VOICE_ICE_SERVERS });
+        this.pc = pc;
+        clearTimeout(this.offerTimer);
+        pc.ontrack = (ev) => {
+          const ms = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
+          if (!this.audioEl) return;
+          this.audioEl.srcObject = ms;
+          this.audioEl.muted = false;
+          this.audioEl
+            .play()
+            .then(() => this.set({ needsAudioUnlock: false }))
+            .catch(() => this.set({ needsAudioUnlock: true }));
+        };
+        pc.onconnectionstatechange = () => {
+          if (this.pc !== pc) return;
+          const st = pc.connectionState;
+          if (st === 'connected') this.set({ connected: true, connecting: false, error: '' });
+          else if (st === 'failed') this.set({ connected: false, connecting: false, error: 'Bağlantı koptu. Tekrar bağlan.' });
+          else if (st === 'disconnected') this.set({ connected: false });
+        };
+        try {
+          await pc.setRemoteDescription({ type: 'offer', sdp });
+          const tr = pc.getTransceivers()[0];
+          if (tr) {
+            tr.direction = 'sendrecv';
+            this.transceiver = tr;
+          }
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription(ans);
+          await waitIceComplete(pc);
+          if (this.pc !== pc || this.s.roomId !== roomId) return;
+          await setDoc(voicePeerRef(roomId, this.me.uid), { answer: pc.localDescription.sdp, answerNonce: this.joinNonce }, { merge: true });
+          clearTimeout(this.connectTimer);
+          this.connectTimer = setTimeout(() => {
+            if (this.pc === pc && pc.connectionState !== 'connected' && this.s.mode === 'listener') {
+              this.set({
+                connecting: false,
+                error: 'Bağlantı kurulamadı. İnternet hattın engelliyor olabilir; Wi-Fi ile ya da biraz sonra tekrar dene.'
+              });
+            }
+          }, 20000);
+        } catch (e) {
+          console.warn('[Voice] answer', e);
+          this.set({ connecting: false, error: 'Bağlantı kurulamadı. Tekrar dene.' });
+        }
+      }
+
+      unlockAudio() {
+        if (!this.audioEl) return;
+        this.audioEl
+          .play()
+          .then(() => this.set({ needsAudioUnlock: false }))
+          .catch(() => this.toast('Ses açılamadı. Sayfaya dokunup tekrar dene.'));
+      }
+
+      requestSpeak() {
+        if (this.s.mode !== 'listener' || !this.me) return;
+        this.set({ myRequest: 'pending' });
+        setDoc(voicePeerRef(this.s.roomId, this.me.uid), { request: 'pending', requestedAt: serverNow() }, { merge: true }).catch(reportDbError);
+      }
+
+      cancelRequest() {
+        if (this.s.mode !== 'listener' || !this.me) return;
+        this.stopMic();
+        this.set({ myRequest: 'none' });
+        setDoc(voicePeerRef(this.s.roomId, this.me.uid), { request: 'none' }, { merge: true }).catch(reportDbError);
+      }
+
+      async startMic() {
+        if (this.s.mode !== 'listener' || this.s.myRequest !== 'approved') return;
+        if (!this.transceiver) {
+          this.toast('Önce yayına bağlanman gerekiyor.');
+          return;
+        }
+        try {
+          const ms = await navigator.mediaDevices.getUserMedia(VOICE_MIC_OPTIONS);
+          if (this.s.mode !== 'listener' || this.s.myRequest !== 'approved') {
+            ms.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          this.micStream = ms;
+          await this.transceiver.sender.replaceTrack(ms.getAudioTracks()[0]);
+          this.set({ micOn: true, micStarted: true });
+        } catch (e) {
+          this.toast('Mikrofon izni verilmedi. Tarayıcıdan mikrofona izin verip tekrar dene.');
+        }
+      }
+
+      toggleMic() {
+        if (!this.micStream) {
+          this.startMic();
+          return;
+        }
+        const t = this.micStream.getAudioTracks()[0];
+        if (!t) return;
+        t.enabled = !t.enabled;
+        this.set({ micOn: t.enabled });
+      }
+
+      stopMic() {
+        if (this.transceiver) {
+          try {
+            this.transceiver.sender.replaceTrack(null).catch(() => {});
+          } catch (e) {}
+        }
+        if (this.micStream) this.micStream.getTracks().forEach((t) => t.stop());
+        this.micStream = null;
+        this.set({ micOn: false, micStarted: false });
+      }
+
+      async retry() {
+        if (this.s.mode !== 'listener' || !this.me) return;
+        const me = this.me;
+        const pointer = this.s.pointer;
+        this.cleanupListener();
+        if (pointer && pointer.active) await this.join(me);
+      }
+
+      leave() {
+        if (this.s.mode !== 'listener') return;
+        const roomId = this.s.roomId;
+        const uid = this.me && this.me.uid;
+        this.cleanupListener();
+        if (db && roomId && uid) deleteDoc(voicePeerRef(roomId, uid)).catch(() => {});
+      }
+
+      cleanupListener() {
+        clearTimeout(this.offerTimer);
+        clearTimeout(this.connectTimer);
+        if (this.unsubMyPeer) {
+          this.unsubMyPeer();
+          this.unsubMyPeer = null;
+        }
+        if (this.unsubRoom) {
+          this.unsubRoom();
+          this.unsubRoom = null;
+        }
+        if (this.pc) {
+          try {
+            this.pc.close();
+          } catch (e) {}
+          this.pc = null;
+        }
+        this.transceiver = null;
+        if (this.micStream) this.micStream.getTracks().forEach((t) => t.stop());
+        this.micStream = null;
+        if (this.audioEl) {
+          try {
+            this.audioEl.pause();
+            this.audioEl.srcObject = null;
+            this.audioEl.remove();
+          } catch (e) {}
+          this.audioEl = null;
+        }
+        window.removeEventListener('pagehide', this.onPageHide);
+        this.set({ ...VOICE_IDLE_STATE, pointer: this.s.pointer });
+      }
+
+      leaveAll() {
+        if (this.s.mode === 'host') this.endRoom();
+        else if (this.s.mode === 'listener') this.leave();
+      }
     }
 
     function KnglSharpLogo({ className = 'h-8 w-auto' }) {
@@ -1684,6 +2563,140 @@
       const canPostLinks = isSiteManager || isMod || isVip || isYetkili;
       const canManageEventsAndWheels = isSiteManager || isYetkili;
       const canPublishAnnouncements = isSiteManager || isYetkili || isMod;
+
+      // ===== CANLI YAYIN + TOPLULUK YAYINI =====
+      const canStream = isSiteManager || hasRole(currentProfile, 'yayin_yetkisi');
+      const [liveStream, setLiveStream] = useState(null);
+      const [showStreamModal, setShowStreamModal] = useState(null);
+      const [streamLinkInput, setStreamLinkInput] = useState('');
+      const [streamTitleInput, setStreamTitleInput] = useState('');
+      const [hideStreamPlayer, setHideStreamPlayer] = useState(false);
+      const [voiceState, setVoiceState] = useState(VOICE_IDLE_STATE);
+      const [voicePanelOpen, setVoicePanelOpen] = useState(false);
+      const toastFnRef = useRef(null);
+      toastFnRef.current = showToast;
+      const voiceRef = useRef(null);
+      if (!voiceRef.current) {
+        voiceRef.current = new VoiceRoomController(
+          (st) => setVoiceState(st),
+          (m) => toastFnRef.current && toastFnRef.current(m)
+        );
+      }
+      const voicePointerLive = !!(voiceState.pointer && voiceState.pointer.active && voiceState.pointer.roomId);
+      const liveStreamActive = !!(liveStream && liveStream.active && getStreamEmbedUrl(liveStream));
+      const canStopLiveStream =
+        liveStreamActive && (isStaff || isSiteManager || liveStream.startedByUid === user?.uid);
+
+      useEffect(() => {
+        if (!db || !authReady) return;
+        const v = voiceRef.current;
+        v.watch();
+        const unsubStream = onSnapshot(
+          doc(db, 'artifacts', appId, 'public', 'data', 'config', 'livechat_stream'),
+          (snap) => setLiveStream(snap.exists() ? snap.data() : null),
+          (e) => reportDbError(e)
+        );
+        return () => {
+          v.unwatch();
+          unsubStream();
+        };
+      }, [authReady]);
+
+      const prevVoiceUidRef = useRef(user?.uid || null);
+      useEffect(() => {
+        if (prevVoiceUidRef.current !== (user?.uid || null)) {
+          voiceRef.current.leaveAll();
+          setVoicePanelOpen(false);
+        }
+        prevVoiceUidRef.current = user?.uid || null;
+      }, [user?.uid]);
+
+      const voiceIdentity = () => ({
+        uid: user.uid,
+        name: currentProfile?.displayName || user.displayName || 'Üye'
+      });
+      const requireRealLogin = () => {
+        if (!user || user.isAnonymous || !currentProfile) {
+          showToast('Bunun için giriş yapmalısın.');
+          return false;
+        }
+        return true;
+      };
+
+      const handleStartLiveStream = (e) => {
+        if (e) e.preventDefault();
+        if (!canStream || !requireRealLogin()) return;
+        const parsed = parseStreamUrl(streamLinkInput);
+        if (!parsed) {
+          showToast('Yayın linki anlaşılamadı. Kick, Twitch veya YouTube linki yapıştır.');
+          return;
+        }
+        const data = {
+          active: true,
+          platform: parsed.platform,
+          channel: parsed.channel || '',
+          videoId: parsed.videoId || '',
+          channelId: parsed.channelId || '',
+          title: streamTitleInput.trim().slice(0, 80),
+          startedByUid: user.uid,
+          startedByName: currentProfile.displayName || 'Üye',
+          startedAt: serverNow()
+        };
+        setLiveStream(data);
+        if (db) {
+          fbWrite(() => {
+            setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'config', 'livechat_stream'), data).catch(reportDbError);
+          });
+        }
+        setShowStreamModal(null);
+        setStreamLinkInput('');
+        setStreamTitleInput('');
+        setHideStreamPlayer(false);
+        showToast('Yayın canlı sohbette açıldı!');
+      };
+
+      const handleStopLiveStream = () => {
+        if (!canStopLiveStream) return;
+        const data = { active: false, endedAt: serverNow() };
+        setLiveStream((prev) => ({ ...(prev || {}), ...data }));
+        if (db) {
+          fbWrite(() => {
+            setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'config', 'livechat_stream'), data, { merge: true }).catch(
+              reportDbError
+            );
+          });
+        }
+        showToast('Canlı yayın kapatıldı.');
+      };
+
+      const handleStartVoice = async (e) => {
+        if (e) e.preventDefault();
+        if (!canStream || !requireRealLogin()) return;
+        const title = streamTitleInput.trim().slice(0, 80) || 'Topluluk Yayını';
+        setShowStreamModal(null);
+        const ok = await voiceRef.current.startRoom(voiceIdentity(), title);
+        if (ok) {
+          setStreamTitleInput('');
+          setVoicePanelOpen(true);
+          showToast('Topluluk yayını başladı!');
+        }
+      };
+
+      const handleRestartMyVoice = async () => {
+        if (!canStream || !requireRealLogin()) return;
+        const title = (voiceState.pointer && voiceState.pointer.title) || 'Topluluk Yayını';
+        const ok = await voiceRef.current.startRoom(voiceIdentity(), title);
+        if (ok) {
+          setVoicePanelOpen(true);
+          showToast('Topluluk yayını yeniden başladı!');
+        }
+      };
+
+      const handleJoinVoice = () => {
+        if (!requireRealLogin()) return;
+        voiceRef.current.join(voiceIdentity());
+        setVoicePanelOpen(true);
+      };
 
       const siteUserStats = useMemo(() => {
         const validUsers = Object.values(allUsers).filter((u) => u && u.uid && !u.isBanned);
@@ -2490,9 +3503,12 @@
         profileObj,
         fallbackRole = 'member',
         fallbackLevel = null,
-        fallbackSub = false
+        fallbackSub = false,
+        context = ''
       ) => {
-        const roles = normalizeUserRoles(profileObj, fallbackRole);
+        const roles = normalizeUserRoles(profileObj, fallbackRole).filter(
+          (r) => context === 'livechat' || !LIVECHAT_ONLY_ROLES.includes(r)
+        );
         const lvl = profileObj?.level || fallbackLevel;
         const subActive =
           fallbackSub ||
@@ -4550,6 +5566,395 @@
 
       return (
         <div className="min-h-screen w-full overflow-x-clip bg-black text-[#e7e9ea] flex justify-center selection:bg-[#1d9bf0]/30">
+          {showStreamModal && (
+            <div
+              className="fixed inset-0 z-[60] bg-black/80 flex items-center justify-center p-4"
+              onClick={() => setShowStreamModal(null)}
+            >
+              <form
+                onClick={(e) => e.stopPropagation()}
+                onSubmit={showStreamModal === 'live' ? handleStartLiveStream : handleStartVoice}
+                className="w-full max-w-md bg-[#16181c] border border-[#2f3336] rounded-2xl p-5 space-y-3 shadow-2xl"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-extrabold text-white text-base flex items-center gap-2">
+                    {showStreamModal === 'live' ? (
+                      <>
+                        <Tv className="w-5 h-5 text-red-400" />
+                        <span>Canlı Sohbette Yayın Aç</span>
+                      </>
+                    ) : (
+                      <>
+                        <Mic className="w-5 h-5 text-purple-400" />
+                        <span>Topluluk Yayını Başlat</span>
+                      </>
+                    )}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowStreamModal(null)}
+                    className="p-1 rounded-full hover:bg-[#2f3336] text-[#71767b] hover:text-white"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {showStreamModal === 'live' ? (
+                  <>
+                    <p className="text-xs text-[#9aa0a6] leading-relaxed">
+                      Önce Kick, Twitch veya YouTube&apos;da yayınını aç, sonra linkini buraya yapıştır. Yayın canlı sohbetin
+                      üstünde herkese görünür.
+                    </p>
+                    <input
+                      autoFocus
+                      value={streamLinkInput}
+                      onChange={(e) => setStreamLinkInput(e.target.value)}
+                      placeholder="ör. kick.com/kanaladi"
+                      className="w-full bg-black border border-[#2f3336] focus:border-red-500 rounded-xl py-2.5 px-3.5 text-sm text-white placeholder-[#71767b] outline-none"
+                    />
+                    {streamLinkInput.trim() &&
+                      (parseStreamUrl(streamLinkInput) ? (
+                        <p className="text-[11px] text-emerald-400 font-bold">
+                          ✓ {STREAM_PLATFORM_LABELS[parseStreamUrl(streamLinkInput).platform]} yayını algılandı
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-red-400">
+                          Link anlaşılamadı. Örnekler: kick.com/kanal · twitch.tv/kanal · youtube.com/watch?v=...
+                        </p>
+                      ))}
+                  </>
+                ) : (
+                  <ul className="text-xs text-[#9aa0a6] space-y-1.5 leading-relaxed list-disc pl-4">
+                    <li>Sesli yayın: sadece sen konuşursun, kimse yazı yazamaz.</li>
+                    <li>Dinleyiciler konuşma isteği gönderir; sen onaylarsan konuşabilirler.</li>
+                    <li>
+                      Aynı anda en fazla {VOICE_MAX_LISTENERS} dinleyici. Yayın boyunca bu sayfayı kapatma, yoksa yayın
+                      kesilir.
+                    </li>
+                  </ul>
+                )}
+
+                <input
+                  value={streamTitleInput}
+                  onChange={(e) => setStreamTitleInput(e.target.value)}
+                  maxLength={80}
+                  placeholder="Yayın başlığı (isteğe bağlı)"
+                  className="w-full bg-black border border-[#2f3336] focus:border-[#1d9bf0] rounded-xl py-2.5 px-3.5 text-sm text-white placeholder-[#71767b] outline-none"
+                />
+                <button
+                  type="submit"
+                  className={`w-full py-2.5 rounded-full font-extrabold text-sm text-white transition ${
+                    showStreamModal === 'live' ? 'bg-red-600 hover:bg-red-500' : 'bg-purple-600 hover:bg-purple-500'
+                  }`}
+                >
+                  {showStreamModal === 'live' ? 'Yayını Aç' : 'Mikrofonu Aç ve Başlat'}
+                </button>
+              </form>
+            </div>
+          )}
+
+          {voicePanelOpen && voiceState.mode !== 'idle' && (() => {
+            const vs = voiceState;
+            const room = vs.room || {};
+            const isHostV = vs.mode === 'host';
+            const hostProf = allUsers[room.hostUid];
+            const speakersList = room.speakers || [];
+            const pendingList = isHostV ? vs.peers.filter((pp) => pp.request === 'pending' && !pp.isSpeaker) : [];
+            const listenerList = isHostV ? vs.peers.filter((pp) => !pp.isSpeaker) : [];
+            const vc = voiceRef.current;
+            return (
+              <div className="fixed inset-0 z-[65] bg-black/85 flex items-end sm:items-center justify-center sm:p-4">
+                <div className="w-full sm:max-w-md max-h-[92vh] overflow-y-auto bg-[#16181c] border border-purple-500/40 rounded-t-3xl sm:rounded-3xl p-5 space-y-4 shadow-2xl">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[10px] font-black uppercase tracking-wider text-purple-300 flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+                        Topluluk Yayını · Canlı
+                      </p>
+                      <h3 className="text-lg font-extrabold text-white truncate">{room.title || 'Topluluk Yayını'}</h3>
+                      <p className="text-[11px] text-[#71767b] flex items-center gap-1">
+                        <Users className="w-3 h-3" />
+                        <span>{room.listenerCount || 0} dinleyici</span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setVoicePanelOpen(false)}
+                      title="Küçült (yayın devam eder)"
+                      className="p-2 rounded-full hover:bg-[#2f3336] text-[#9aa0a6] hover:text-white shrink-0"
+                    >
+                      <Minimize2 className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-col items-center gap-2 py-2">
+                    <div
+                      className={`rounded-full p-1 ${
+                        vs.hostMuted ? 'bg-[#2f3336]' : 'bg-gradient-to-tr from-purple-500 to-fuchsia-400 animate-pulse'
+                      }`}
+                    >
+                      {renderAvatar(hostProf, room.hostName, hostProf?.avatarColor || 'blue', 'w-20 h-20 text-2xl')}
+                    </div>
+                    <p className="font-extrabold text-white text-sm flex items-center gap-1.5">
+                      {room.hostName}
+                      {vs.hostMuted ? (
+                        <MicOff className="w-3.5 h-3.5 text-red-400" />
+                      ) : (
+                        <Mic className="w-3.5 h-3.5 text-emerald-400" />
+                      )}
+                    </p>
+                    <p className="text-[10px] uppercase tracking-wider text-purple-300 font-bold">Yayıncı</p>
+                  </div>
+
+                  {speakersList.length > 0 && (
+                    <div>
+                      <p className="text-[10px] uppercase tracking-wider text-[#71767b] font-bold mb-2">Konuşmacılar</p>
+                      <div className="flex flex-wrap gap-3">
+                        {speakersList.map((sp) => {
+                          const spProf = allUsers[sp.uid];
+                          return (
+                            <div key={sp.uid} className="flex flex-col items-center gap-1 w-16">
+                              {renderAvatar(spProf, sp.name, spProf?.avatarColor || 'blue', 'w-11 h-11 text-sm')}
+                              <span className="text-[10px] text-white font-bold truncate w-full text-center">{sp.name}</span>
+                              {isHostV && (
+                                <button
+                                  type="button"
+                                  onClick={() => vc.removeSpeaker(sp.uid)}
+                                  className="text-[9px] px-1.5 py-0.5 rounded-full bg-red-500/15 text-red-300 font-bold"
+                                >
+                                  Sustur
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-[#71767b] text-center bg-black/50 rounded-xl px-3 py-2">
+                    Bu yayında yazı yazılamaz. Sadece yayıncı ve onayladığı kişiler konuşabilir.
+                  </p>
+
+                  {!isHostV && (
+                    <div className="space-y-2">
+                      {vs.connecting && !vs.connected && !vs.error && (
+                        <p className="text-xs text-[#9aa0a6] text-center flex items-center justify-center gap-2">
+                          <span className="w-4 h-4 rounded-full border-2 border-purple-400 border-t-transparent animate-spin" />
+                          Yayına bağlanılıyor...
+                        </p>
+                      )}
+                      {vs.error && (
+                        <div className="text-center space-y-2">
+                          <p className="text-xs text-red-400">{vs.error}</p>
+                          <button
+                            type="button"
+                            onClick={() => vc.retry()}
+                            className="px-4 py-1.5 rounded-full bg-white text-black text-xs font-extrabold"
+                          >
+                            Tekrar Bağlan
+                          </button>
+                        </div>
+                      )}
+                      {vs.needsAudioUnlock && (
+                        <button
+                          type="button"
+                          onClick={() => vc.unlockAudio()}
+                          className="w-full py-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-sm flex items-center justify-center gap-2"
+                        >
+                          <Volume2 className="w-4 h-4" />
+                          <span>Sesi Aç</span>
+                        </button>
+                      )}
+                      {vs.connected && (
+                        <p className="text-xs text-emerald-400 text-center font-bold flex items-center justify-center gap-1.5">
+                          <Headphones className="w-3.5 h-3.5" />
+                          <span>Bağlandın, dinliyorsun</span>
+                        </p>
+                      )}
+
+                      {vs.myRequest === 'approved' ? (
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => vc.toggleMic()}
+                            className={`py-2.5 rounded-full font-extrabold text-sm flex items-center justify-center gap-1.5 ${
+                              vs.micOn ? 'bg-emerald-500 text-black' : 'bg-white text-black'
+                            }`}
+                          >
+                            {vs.micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                            <span>{!vs.micStarted ? 'Mikrofonu Aç' : vs.micOn ? 'Mikrofon Açık' : 'Mikrofon Kapalı'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => vc.cancelRequest()}
+                            className="py-2.5 rounded-full bg-black border border-[#2f3336] text-[#e7e9ea] font-extrabold text-sm"
+                          >
+                            Konuşmayı Bırak
+                          </button>
+                        </div>
+                      ) : vs.myRequest === 'pending' ? (
+                        <button
+                          type="button"
+                          onClick={() => vc.cancelRequest()}
+                          className="w-full py-2.5 rounded-full bg-amber-500/20 border border-amber-500/50 text-amber-300 font-extrabold text-sm flex items-center justify-center gap-1.5"
+                        >
+                          <Hand className="w-4 h-4" />
+                          <span>İstek gönderildi · Geri al</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={!vs.connected}
+                          onClick={() => vc.requestSpeak()}
+                          className="w-full py-2.5 rounded-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold text-sm flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Hand className="w-4 h-4" />
+                          <span>{vs.myRequest === 'rejected' ? 'Tekrar Konuşma İsteği Gönder' : 'Konuşma İsteği Gönder'}</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          vc.leave();
+                          setVoicePanelOpen(false);
+                        }}
+                        className="w-full py-2 rounded-full bg-black border border-red-500/40 text-red-300 font-extrabold text-xs"
+                      >
+                        Yayından Ayrıl
+                      </button>
+                    </div>
+                  )}
+
+                  {isHostV && (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => vc.toggleHostMic()}
+                          className={`py-2.5 rounded-full font-extrabold text-sm flex items-center justify-center gap-1.5 ${
+                            vs.micOn ? 'bg-emerald-500 text-black' : 'bg-white text-black'
+                          }`}
+                        >
+                          {vs.micOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                          <span>{vs.micOn ? 'Mikrofon Açık' : 'Mikrofon Kapalı'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            vc.endRoom();
+                            setVoicePanelOpen(false);
+                            showToast('Topluluk yayını bitti.');
+                          }}
+                          className="py-2.5 rounded-full bg-red-600 hover:bg-red-500 text-white font-extrabold text-sm"
+                        >
+                          Yayını Bitir
+                        </button>
+                      </div>
+
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-amber-300 font-bold mb-1.5 flex items-center gap-1">
+                          <Hand className="w-3 h-3" />
+                          Konuşma İstekleri ({pendingList.length})
+                        </p>
+                        {pendingList.length === 0 ? (
+                          <p className="text-[11px] text-[#71767b]">Şu an bekleyen istek yok.</p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {pendingList.map((pp) => (
+                              <div key={pp.uid} className="flex items-center justify-between gap-2 p-2 rounded-xl bg-black border border-amber-500/30">
+                                <span className="text-xs font-bold text-white truncate">{pp.name}</span>
+                                <div className="flex gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => vc.approve(pp.uid)}
+                                    className="px-2.5 py-1 rounded-full bg-emerald-500 text-black text-[11px] font-extrabold"
+                                  >
+                                    Onayla
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => vc.reject(pp.uid)}
+                                    className="px-2.5 py-1 rounded-full bg-red-500/20 text-red-300 text-[11px] font-extrabold"
+                                  >
+                                    Reddet
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wider text-[#71767b] font-bold mb-1.5">
+                          Dinleyiciler ({listenerList.length})
+                        </p>
+                        {listenerList.length === 0 ? (
+                          <p className="text-[11px] text-[#71767b]">Henüz dinleyici yok. Canlı sohbette duyurabilirsin.</p>
+                        ) : (
+                          <div className="max-h-40 overflow-y-auto space-y-1">
+                            {listenerList.map((pp) => (
+                              <div key={pp.uid} className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-black/60">
+                                <span className="text-xs text-[#e7e9ea] truncate flex items-center gap-1.5">
+                                  <span className={`w-1.5 h-1.5 rounded-full ${pp.connected ? 'bg-emerald-400' : 'bg-[#71767b]'}`} />
+                                  {pp.name}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => vc.kick(pp.uid)}
+                                  title="Yayından çıkar"
+                                  className="p-1 rounded-full text-[#71767b] hover:text-red-400 hover:bg-red-500/10"
+                                >
+                                  <UserMinus className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-[#71767b] text-center">
+                        Yayın boyunca bu sayfayı kapatma. Paneli küçültüp sitede gezebilirsin.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {!voicePanelOpen && voiceState.mode !== 'idle' && (
+            <div className="fixed z-[55] left-1/2 -translate-x-1/2 bottom-20 sm:bottom-6 bg-purple-700 border border-purple-400/50 rounded-full shadow-2xl pl-3 pr-1.5 py-1.5 flex items-center gap-2 max-w-[94vw]">
+              {voiceState.mode === 'host' && !voiceState.micOn ? (
+                <MicOff className="w-4 h-4 text-white shrink-0" />
+              ) : (
+                <Mic className="w-4 h-4 text-white shrink-0" />
+              )}
+              <span className="text-xs font-extrabold text-white truncate">
+                {voiceState.mode === 'host'
+                  ? 'Topluluk yayınındasın · ' + ((voiceState.peers || []).filter((pp) => pp.request === 'pending').length || 0) + ' istek'
+                  : 'Topluluk yayınını dinliyorsun'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setVoicePanelOpen(true)}
+                className="px-3 py-1 rounded-full bg-white text-black text-[11px] font-extrabold shrink-0"
+              >
+                Aç
+              </button>
+              {voiceState.mode === 'listener' && (
+                <button
+                  type="button"
+                  onClick={() => voiceRef.current.leave()}
+                  className="px-3 py-1 rounded-full bg-black/40 text-white text-[11px] font-extrabold shrink-0"
+                >
+                  Ayrıl
+                </button>
+              )}
+            </div>
+          )}
+
           {postActionTarget && (
             <div
               className="fixed inset-0 z-[60] bg-black/70 flex items-center justify-center p-4"
@@ -4728,6 +6133,7 @@
                     { id: 'mod', label: 'Mod Rolü', color: 'text-red-400' },
                     { id: 'vip', label: 'VIP Rolü (Sarı Post)', color: 'text-amber-300' },
                     { id: 'goat', label: 'GOAT Rolü', color: 'text-purple-400' },
+                    { id: 'yayin_yetkisi', label: 'Yayın Yetkisi (Canlı Sohbet)', color: 'text-red-400' },
                     { id: 'member', label: 'Tüm Rolleri Sıfırla (Üye)', color: 'text-[#e7e9ea]' }
                   ].map((r) => {
                     const liveTarget = allUsers[contextMenu.targetUser.uid] || contextMenu.targetUser;
@@ -4941,7 +6347,7 @@
                             }`}
                           />
                           {item.liveDot && (
-                            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping absolute -top-0.5 left-3.5" />
+                            <span className={`w-2 h-2 rounded-full ${liveStreamActive || voicePointerLive ? 'bg-red-500' : 'bg-emerald-400'} animate-ping absolute -top-0.5 left-3.5`} />
                           )}
                           <span className="hidden xl:block text-[15px]">{item.label}</span>
                         </div>
@@ -5844,6 +7250,168 @@
 
               {activeNav === 'livechat' && (
                 <div className="flex-1 flex flex-col relative">
+                  {(canStream || (isStaff && (liveStreamActive || voicePointerLive))) && (
+                    <div className="p-3 bg-[#16181c] border-b border-[#2f3336] flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-bold text-red-300 flex items-center gap-1 mr-1">
+                        <Radio className="w-3.5 h-3.5" /> Yayın:
+                      </span>
+                      {canStream && !liveStreamActive && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStreamLinkInput('');
+                            setStreamTitleInput('');
+                            setShowStreamModal('live');
+                          }}
+                          className="px-3 py-1.5 rounded-full bg-red-600 hover:bg-red-500 text-white font-extrabold flex items-center gap-1.5 transition"
+                        >
+                          <Tv className="w-3.5 h-3.5" />
+                          <span>Canlı Sohbette Yayın Aç</span>
+                        </button>
+                      )}
+                      {canStopLiveStream && (
+                        <button
+                          type="button"
+                          onClick={handleStopLiveStream}
+                          className="px-3 py-1.5 rounded-full bg-black border border-red-500/60 text-red-300 hover:bg-red-500/10 font-extrabold transition"
+                        >
+                          Canlı Yayını Bitir
+                        </button>
+                      )}
+                      {canStream && voiceState.mode === 'idle' && !voicePointerLive && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStreamTitleInput('');
+                            setShowStreamModal('voice');
+                          }}
+                          className="px-3 py-1.5 rounded-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold flex items-center gap-1.5 transition"
+                        >
+                          <Mic className="w-3.5 h-3.5" />
+                          <span>Topluluk Yayını Başlat</span>
+                        </button>
+                      )}
+                      {voiceState.mode === 'host' && (
+                        <button
+                          type="button"
+                          onClick={() => setVoicePanelOpen(true)}
+                          className="px-3 py-1.5 rounded-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold flex items-center gap-1.5 transition"
+                        >
+                          <Mic className="w-3.5 h-3.5" />
+                          <span>Topluluk Yayını Paneli</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {liveStreamActive && (
+                    <div className="border-b border-[#2f3336] bg-black">
+                      <div className="px-3 py-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span className="px-2 py-0.5 rounded-md bg-red-600 text-white text-[10px] font-black tracking-wider animate-pulse shrink-0">
+                            CANLI
+                          </span>
+                          <div className="min-w-0">
+                            <p className="text-xs font-extrabold text-white truncate">
+                              {liveStream.title || (STREAM_PLATFORM_LABELS[liveStream.platform] || '') + ' yayını'}
+                            </p>
+                            <p className="text-[10px] text-[#71767b] truncate">
+                              {liveStream.startedByName} · {STREAM_PLATFORM_LABELS[liveStream.platform]}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setHideStreamPlayer((v) => !v)}
+                          className="px-2.5 py-1 rounded-full bg-[#16181c] border border-[#2f3336] text-[11px] font-bold text-[#e7e9ea] hover:bg-[#202327] shrink-0"
+                        >
+                          {hideStreamPlayer ? 'Yayını Göster' : 'Yayını Gizle'}
+                        </button>
+                      </div>
+                      {!hideStreamPlayer && (
+                        <div className="relative w-full" style={{ aspectRatio: '16 / 9' }}>
+                          <iframe
+                            key={getStreamEmbedUrl(liveStream)}
+                            src={getStreamEmbedUrl(liveStream)}
+                            title="Canlı yayın"
+                            className="absolute inset-0 w-full h-full"
+                            frameBorder="0"
+                            scrolling="no"
+                            allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
+                            allowFullScreen
+                            referrerPolicy="strict-origin-when-cross-origin"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {voicePointerLive && (
+                    <div className="m-3 p-3 rounded-2xl bg-gradient-to-r from-purple-600/25 to-fuchsia-600/10 border border-purple-500/40 flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex items-center gap-2.5">
+                        <div className="w-10 h-10 rounded-full bg-purple-600 flex items-center justify-center shrink-0">
+                          <Mic className="w-5 h-5 text-white" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-[10px] font-black uppercase tracking-wider text-purple-300">
+                            Topluluk Yayını · Canlı
+                          </p>
+                          <p className="text-sm font-extrabold text-white truncate">
+                            {voiceState.pointer.title || 'Topluluk Yayını'}
+                          </p>
+                          <p className="text-[11px] text-[#9aa0a6] truncate">{voiceState.pointer.hostName} konuşuyor</p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {voiceState.mode !== 'idle' ? (
+                          <button
+                            type="button"
+                            onClick={() => setVoicePanelOpen(true)}
+                            className="px-3.5 py-1.5 rounded-full bg-white text-black text-xs font-extrabold"
+                          >
+                            Paneli Aç
+                          </button>
+                        ) : voiceState.pointer.hostUid === user?.uid ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={handleRestartMyVoice}
+                              className="px-3 py-1.5 rounded-full bg-purple-500 hover:bg-purple-400 text-white text-xs font-extrabold"
+                            >
+                              Yeniden Başlat
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => voiceRef.current.forceEndPointer()}
+                              className="px-3 py-1.5 rounded-full bg-black/60 border border-red-500/50 text-red-300 text-xs font-extrabold"
+                            >
+                              Bitir
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={handleJoinVoice}
+                            className="px-3.5 py-1.5 rounded-full bg-purple-500 hover:bg-purple-400 text-white text-xs font-extrabold flex items-center gap-1"
+                          >
+                            <Headphones className="w-3.5 h-3.5" />
+                            <span>Dinle</span>
+                          </button>
+                        )}
+                        {isStaff && voiceState.mode !== 'host' && voiceState.pointer.hostUid !== user?.uid && (
+                          <button
+                            type="button"
+                            onClick={() => voiceRef.current.forceEndPointer()}
+                            title="Topluluk yayınını kapat (yetkili)"
+                            className="p-1.5 rounded-full bg-black/50 text-red-300 hover:bg-red-500/20"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   {isStaff && (
                     <div className="p-3 bg-[#16181c] border-b border-[#2f3336] flex flex-wrap items-center gap-2 text-xs">
                       <span className="font-bold text-amber-300 flex items-center gap-1 mr-1">
@@ -5981,7 +7549,8 @@
                                     liveSender,
                                     senderRole,
                                     msg.authorLevel,
-                                    msg.isSubscriber
+                                    msg.isSubscriber,
+                                    'livechat'
                                   )}
                                   {msg.authorUid !== user?.uid && (
                                     <button
