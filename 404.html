@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KNGL · w.kngl</title>
+  <style>
+    html, body {
+      background: #000000;
+      color: #e7e9ea;
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    #m { display: none; text-align: center; padding: 48px 16px; }
+    a { color: #1d9bf0; }
+  </style>
+  <script>
+    // w.kngl sayfa adresleri (ör. /w.kngl/canli-sohbet, /w.kngl/profil/kullaniciadi)
+    // GitHub Pages bu adresleri tanımadığı için bu dosyayı açar.
+    // Bu kod ziyaretçiyi, hangi sayfayı istediği bilgisiyle index.html'e gönderir.
+    // BU DOSYAYI DEĞİŞTİRMEYİN. index.html ile aynı yerde durmalı.
+    (function (l) {
+      if (l.search.slice(0, 2) === '?/') return; // döngüye girmesin
+      var keep = /\.github\.io$/i.test(l.hostname) ? 1 : 0;
+      var segs = l.pathname.split('/');
+      var base = segs.slice(0, 1 + keep).join('/') + '/';
+      var rest = segs.slice(1 + keep).join('/');
+      l.replace(
+        l.protocol + '//' + l.host + base + '?/' +
+        rest.replace(/&/g, '~and~') +
+        (l.search ? '&' + l.search.slice(1).replace(/&/g, '~and~') : '') +
+        l.hash
+      );
+    })(window.location);
+  </script>
+</head>
+<body>
+  <p id="m">Sayfa bulunamadı. <a id="a" href="/">Ana sayfaya dön</a></p>
+  <script>
+    (function (l) {
+      if (l.search.slice(0, 2) !== '?/') return;
+      var keep = /\.github\.io$/i.test(l.hostname) ? 1 : 0;
+      document.getElementById('a').href = l.pathname.split('/').slice(0, 1 + keep).join('/') + '/';
+      document.getElementById('m').style.display = 'block';
+    })(window.location);
+  </script>
+</body>
+</html>
