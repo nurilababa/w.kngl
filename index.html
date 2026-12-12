@@ -4,6 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
   <title>KNGL · w.kngl</title>
+  <!-- =====================================================================
+       w.kngl VERİTABANI ADRESİ
+       Boş ('') = Firebase (eski sistem) kullanılır.
+       Kendi sunucumuz kurulunca adresi buraya yazılır, ör. 'wss://141-147-1-2.sslip.io/ws'
+       ===================================================================== -->
+  <script>
+    window.KNGL_DB_URL = '';
+    window.__knglIlkAdres = location.href;
+  </script>
   <!-- Sayfa adresleri: 404.html'den gelen "?/sayfa" adresini gerçek adrese çevirir (ör. /w.kngl/canli-sohbet) -->
   <script>
     (function (l) {
@@ -26,18 +35,44 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Babel (Tarayıcıda JSX derlemesi için) -->
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-  <!-- Import Map: React, Firebase 11.6.1 ve Lucide Icons -->
-  <script type="importmap">
-    {
-      "imports": {
-        "react": "https://esm.sh/react@18.3.1",
-        "react-dom/client": "https://esm.sh/react-dom@18.3.1/client",
-        "lucide-react": "https://esm.sh/lucide-react@0.468.0?deps=react@18.3.1",
-        "firebase/app": "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js",
-        "firebase/auth": "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js",
-        "firebase/firestore": "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js"
-      }
-    }
+  <!-- Import Map: React, Firebase 11.6.1, Lucide Icons ve w.kngl veritabanı bağlantısı (kngl-db.js) -->
+  <script>
+    (function () {
+      var KNGL_ISTEMCI = '1.0.0';
+      var SAYFALAR = ['anasayfa', 'canli-sohbet', 'mesajlar', 'bildirimler', 'profil', 'etkinlikler', 'duyurular', 'kisi-ara',
+        'begenilerim', 'puan-siralamasi', 'kaydedilenler', 'kurallar', 'site-rehberi', 'ayarlar', 'ban-talepleri'];
+      var kok = '/';
+      try {
+        if (window.KNGL_SITE_KOKU) {
+          kok = window.KNGL_SITE_KOKU;
+        } else {
+          var parca = new URL(window.__knglIlkAdres || location.href).pathname.split('/').filter(Boolean);
+          var tut = [];
+          for (var i = 0; i < parca.length; i++) {
+            var p = decodeURIComponent(parca[i]).toLowerCase();
+            if (SAYFALAR.indexOf(p) >= 0) break;
+            if (i === parca.length - 1 && /\.html?$/.test(p)) break;
+            tut.push(parca[i]);
+          }
+          kok = '/' + tut.join('/') + (tut.length ? '/' : '');
+        }
+      } catch (e) {}
+      var harita = {
+        imports: {
+          'react': 'https://esm.sh/react@18.3.1',
+          'react-dom/client': 'https://esm.sh/react-dom@18.3.1/client',
+          'lucide-react': 'https://esm.sh/lucide-react@0.468.0?deps=react@18.3.1',
+          'firebase/app': 'https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js',
+          'firebase/auth': 'https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js',
+          'firebase/firestore': window.KNGL_DB_URL
+            ? kok + 'kngl-db.js?v=' + KNGL_ISTEMCI
+            : 'https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js'
+        }
+      };
+      window.__knglKok = kok;
+      window.__knglIstemci = KNGL_ISTEMCI;
+      document.write('<script type="importmap">' + JSON.stringify(harita) + '<\/script>');
+    })();
   </script>
   <style>
     html, body {
@@ -160,6 +195,24 @@
     } from 'lucide-react';
 
     // ============================================================================
+    // w.kngl VERİTABANI (kngl-db.js). Adres boşsa site Firebase ile çalışır.
+    // ============================================================================
+    const KNGL_EK = (typeof window !== 'undefined' && window.__kngl) || null;
+    const KNGL_MODU = !!(KNGL_EK && KNGL_EK.KNGL_MODU);
+    const KNGL_ADRESI = (KNGL_EK && KNGL_EK.KNGL_ADRESI) || '';
+    function knglCall(...a) {
+      if (!KNGL_EK) return Promise.reject(Object.assign(new Error('kngl-yok'), { code: 'unavailable' }));
+      return KNGL_EK.knglCall(...a);
+    }
+    // Taşıma aracı için kngl-db.js'yi gerektiğinde yükle (Firebase modunda da çalışır)
+    async function knglEkYukle() {
+      if (window.__kngl) return window.__kngl;
+      await import((window.__knglKok || '/') + 'kngl-db.js?v=' + (window.__knglIstemci || '1'));
+      if (!window.__kngl) throw Object.assign(new Error('kngl-db.js yüklenemedi'), { code: 'unavailable' });
+      return window.__kngl;
+    }
+
+    // ============================================================================
     // KURUCU / SİTE YÖNETİCİSİ E-POSTA KİLİDİ
     // ============================================================================
     const FOUNDER_EMAILS = ['nuriefekaragol59@gmail.com'];
@@ -226,8 +279,16 @@
       dbStatusStore.error = error;
       dbStatusStore.listeners.forEach((fn) => fn());
     }
+    // w.kngl veritabanında kural reddi (yavaş mod, yetki vb.) bağlantı hatası değildir: sadece uyarı gösterilir
+    const knglUyariStore = { son: '', listeners: new Set() };
+    const knglBilinenKullanicilar = new Set();
     function reportDbError(e) {
       const code = (e && (e.code || e.message)) || 'bilinmeyen-hata';
+      if (KNGL_MODU && e && e.code && /permission-denied|resource-exhausted|not-found|invalid-argument|failed-precondition|already-exists/.test(e.code)) {
+        knglUyariStore.son = e.code + ':' + (e.message || '');
+        knglUyariStore.listeners.forEach((fn) => fn());
+        return;
+      }
       console.warn('[Firestore]', code);
       setDbStatus('error', String(code));
     }
@@ -790,6 +851,7 @@
     let mediaDbHolder = null;
     let mediaReadyPromise = null;
     function ensureMediaDb() {
+      if (KNGL_MODU) return Promise.resolve(db);
       if (mediaReadyPromise) return mediaReadyPromise;
       mediaReadyPromise = (async () => {
         try {
@@ -2010,6 +2072,295 @@
       } catch (e) {}
     }
 
+    // ============================================================================
+    // w.kngl VERİTABANI PANELİ (Ayarlar → Güvenlik, sadece Site Yöneticisi)
+    // ============================================================================
+    const KNGL_TASINACAK_KOLONLAR = [
+      'users',
+      'announcements',
+      'events',
+      'custom_wheels',
+      'custom_emotes',
+      'appeals',
+      'stories',
+      { ad: 'post_media', sayfa: 6 },
+      'posts',
+      'dms',
+      { ad: 'notifications', sonGun: 60 },
+      { ad: 'livechat', sonN: 500 }
+    ];
+    function knglWsAdresi(girdi) {
+      let a = String(girdi || '').trim();
+      if (!a) return '';
+      if (!/^[a-z]+:\/\//i.test(a)) a = 'wss://' + a;
+      a = a.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+      try {
+        const u = new URL(a);
+        if (!u.pathname || u.pathname === '/') u.pathname = '/ws';
+        return u.toString().replace(/\/$/, '');
+      } catch (e) {
+        return '';
+      }
+    }
+    function knglHttpAdresi(ws) {
+      return String(ws || '')
+        .replace(/^wss:/i, 'https:')
+        .replace(/^ws:/i, 'http:')
+        .replace(/\/ws$/, '');
+    }
+
+    function KnglVeritabaniPaneli({ db, app, appIdDegeri, showToast }) {
+      const kok = 'artifacts/' + appIdDegeri + '/public/data';
+      const [durum, setDurum] = React.useState(null);
+      const [durumHata, setDurumHata] = React.useState('');
+      const [adres, setAdres] = React.useState(() => {
+        try {
+          return localStorage.getItem('kngl_hedef_adres') || KNGL_ADRESI || '';
+        } catch (e) {
+          return KNGL_ADRESI || '';
+        }
+      });
+      const [test, setTest] = React.useState('');
+      const [mesgul, setMesgul] = React.useState(false);
+      const [ilerleme, setIlerleme] = React.useState('');
+
+      React.useEffect(() => {
+        if (!KNGL_MODU || !db) return undefined;
+        let iptal = false;
+        const al = () =>
+          knglCall(db, 'durum', {})
+            .then((d) => {
+              if (!iptal) {
+                setDurum(d);
+                setDurumHata('');
+              }
+            })
+            .catch((e) => {
+              if (!iptal) setDurumHata((e && e.code) || 'baglanti-yok');
+            });
+        al();
+        const t = setInterval(al, 10000);
+        return () => {
+          iptal = true;
+          clearInterval(t);
+        };
+      }, [db]);
+
+      const sayi = (n) => Number(n || 0).toLocaleString('tr-TR');
+      const wsHedef = knglWsAdresi(adres);
+      const devamAnahtari = (mod) => 'kngl_aktar_' + mod + '_' + wsHedef;
+      const yarimKalmis = (() => {
+        try {
+          return !!localStorage.getItem(devamAnahtari('hepsi'));
+        } catch (e) {
+          return false;
+        }
+      })();
+      const adresKaydet = (v) => {
+        setAdres(v);
+        try {
+          localStorage.setItem('kngl_hedef_adres', v);
+        } catch (e) {}
+      };
+
+      const testEt = async () => {
+        if (!wsHedef) {
+          setTest('Önce sunucu adresini yaz.');
+          return;
+        }
+        setTest('Bağlanılıyor...');
+        try {
+          const r = await fetch(knglHttpAdresi(wsHedef) + '/durum', { cache: 'no-store' });
+          const d = await r.json();
+          setTest(
+            d && d.calisiyor
+              ? '✅ Sunucu çalışıyor. Bağlı cihaz: ' + sayi(d.baglanti) + ', toplam kayıt: ' + sayi(d.belgeSayisi)
+              : 'Sunucu cevap verdi ama tanınmadı.'
+          );
+        } catch (e) {
+          setTest('❌ Sunucuya ulaşılamadı. Adresi ve sunucunun açık olduğunu kontrol et.');
+        }
+      };
+
+      const kopyala = async (mod) => {
+        if (!wsHedef) {
+          setTest('Önce sunucu adresini yaz.');
+          return;
+        }
+        const soru =
+          mod === 'eksik'
+            ? "Firebase'de olup yeni sunucuda olmayan kayıtlar kopyalanacak. Devam?"
+            : "Firebase'deki veriler yeni sunucuya kopyalanacak (Firebase'den silinmez). Devam?";
+        if (!window.confirm(soru)) return;
+        setMesgul(true);
+        setIlerleme('Başlıyor...');
+        try {
+          const ek = await knglEkYukle();
+          const s = await ek.knglAktar({
+            hedefUrl: wsHedef,
+            app,
+            kok,
+            kolonlar: KNGL_TASINACAK_KOLONLAR,
+            belgeler: [kok + '/config/livechat_settings', kok + '/config/livechat_stream', kok + '/config/community_voice'],
+            mod,
+            devamAnahtari: devamAnahtari(mod),
+            ilerleme: (p) =>
+              setIlerleme(
+                (p.asama === 'bitti' ? '✅ Bitti. ' : (p.kolon || '') + ' kopyalanıyor... ') +
+                  'Okunan: ' +
+                  sayi(p.sonuc.okunan) +
+                  ', yazılan: ' +
+                  sayi(p.sonuc.yazilan) +
+                  (p.sonuc.atlanan ? ', zaten olan: ' + sayi(p.sonuc.atlanan) : '')
+              )
+          });
+          showToast('Veriler yeni sunucuya kopyalandı! (' + sayi(s.yazilan) + ' kayıt)');
+        } catch (e) {
+          const kod = String((e && (e.code || e.message)) || '');
+          setIlerleme(
+            '⚠️ Yarıda kaldı: ' +
+              (/resource-exhausted|quota/i.test(kod)
+                ? 'Firebase günlük okuma hakkı doldu. Yarın tekrar bas, kaldığı yerden devam eder.'
+                : /kngl-db/.test(kod)
+                ? 'kngl-db.js dosyası bulunamadı. GitHub\'a index.html ile birlikte yükle.'
+                : /permission-denied/.test(kod)
+                ? 'Yetki hatası. Kurucu hesabıyla giriş yaptığından emin ol.'
+                : kod) +
+              ' (Kaldığı yer kaydedildi.)'
+          );
+        }
+        setMesgul(false);
+      };
+
+      const herkesiGecir = async () => {
+        if (!wsHedef) {
+          setTest('Önce sunucu adresini yaz.');
+          return;
+        }
+        if (
+          !window.confirm(
+            "Eski sistemde (Firebase) açık olan sayfalar yenilenip yeni sunucuya geçecek. Bunu yeni index.html GitHub'a yüklendikten sonra yap. Devam?"
+          )
+        )
+          return;
+        try {
+          const ek = await knglEkYukle();
+          await ek.knglTasimaSinyali({ app, kok, url: wsHedef, aktif: true });
+          showToast('Geçiş sinyali gönderildi. Eski sayfalar yenileniyor.');
+        } catch (e) {
+          showToast('Sinyal gönderilemedi: ' + ((e && e.code) || 'hata'));
+        }
+      };
+
+      const yedekAl = async () => {
+        try {
+          const r = await knglCall(db, 'yedekAl', {});
+          showToast('Yedek alındı: ' + r.dosya + ' (' + r.boyutMB + ' MB)');
+        } catch (e) {
+          showToast('Yedek alınamadı.');
+        }
+      };
+
+      const kutular = durum
+        ? [
+            ['Durum', durum.calisiyor ? '● Çalışıyor' : '?'],
+            ['Çevrimiçi üye', sayi(durum.cevrimici)],
+            ['Bağlı cihaz', sayi(durum.baglanti)],
+            ['Toplam kayıt', sayi(durum.belgeSayisi)],
+            ['Bugün okuma', sayi(durum.bugun && durum.bugun.okuma)],
+            ['Bugün yazma', sayi(durum.bugun && durum.bugun.yazma)],
+            ['Günlük sınır', 'YOK'],
+            ['Sıfırlanma', 'Her gece 00:00']
+          ]
+        : [];
+
+      return (
+        <div className="p-4 rounded-2xl bg-[#16181c] border border-sky-500/40 space-y-3 mb-4">
+          <h3 className="font-extrabold text-sm text-white">w.kngl Veritabanı</h3>
+          <p className="text-xs text-[#71767b]">
+            Şu an kullanılan:{' '}
+            <b className="text-white">{KNGL_MODU ? 'w.kngl veritabanı (kendi sunucumuz)' : 'Firebase (eski sistem)'}</b>
+          </p>
+          {KNGL_MODU &&
+            (durum ? (
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                {kutular.map(([k, v]) => (
+                  <div key={k} className="bg-black border border-[#2f3336] rounded-xl px-3 py-2">
+                    <div className="text-[#71767b]">{k}</div>
+                    <div className="font-extrabold text-white">{v}</div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-[#71767b]">
+                {durumHata ? 'Sunucu durumu alınamadı (' + durumHata + ').' : 'Sunucu durumu alınıyor...'}
+              </p>
+            ))}
+          {KNGL_MODU && (
+            <button
+              type="button"
+              onClick={yedekAl}
+              className="w-full py-2 rounded-full bg-[#202327] hover:bg-[#2f3336] text-white font-extrabold text-xs"
+            >
+              Şimdi Yedek Al
+            </button>
+          )}
+          <div className="pt-2 border-t border-[#2f3336] space-y-2">
+            <p className="text-xs text-[#71767b] leading-relaxed">
+              Firebase&apos;den yeni sunucuya taşıma. Önce yukarıdaki &quot;Şifreleri Güvenli Sisteme Taşı&quot; butonuna bas,
+              sonra burada sırayla ilerle.
+            </p>
+            <input
+              value={adres}
+              onChange={(e) => adresKaydet(e.target.value)}
+              placeholder="Sunucu adresi (ör. 141-147-1-2.sslip.io)"
+              className="w-full bg-black border border-[#2f3336] focus:border-[#1d9bf0] rounded-xl px-3 py-2 text-sm text-white outline-none"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={testEt}
+                disabled={mesgul}
+                className="py-2 rounded-full bg-[#202327] hover:bg-[#2f3336] text-white font-extrabold text-xs disabled:opacity-60"
+              >
+                1) Bağlantıyı Dene
+              </button>
+              <button
+                type="button"
+                onClick={() => kopyala('hepsi')}
+                disabled={mesgul}
+                className="py-2 rounded-full bg-sky-500 hover:bg-sky-400 text-black font-extrabold text-xs disabled:opacity-60"
+              >
+                {yarimKalmis ? '2) Kaldığı Yerden Devam' : '2) Verileri Kopyala'}
+              </button>
+              <button
+                type="button"
+                onClick={herkesiGecir}
+                disabled={mesgul}
+                className="py-2 rounded-full bg-amber-400 hover:bg-amber-300 text-black font-extrabold text-xs disabled:opacity-60"
+              >
+                3) Herkesi Yeni Sisteme Geçir
+              </button>
+              <button
+                type="button"
+                onClick={() => kopyala('eksik')}
+                disabled={mesgul}
+                className="py-2 rounded-full bg-[#202327] hover:bg-[#2f3336] text-white font-extrabold text-xs disabled:opacity-60"
+              >
+                4) Son Farkları Kopyala
+              </button>
+            </div>
+            {test && <p className="text-xs text-[#e7e9ea]">{test}</p>}
+            {ilerleme && (
+              <pre className="text-[11px] text-[#e7e9ea] bg-black border border-[#2f3336] rounded-xl p-3 whitespace-pre-wrap">
+                {ilerleme}
+              </pre>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     function App() {
       const [user, setUser] = useState(null);
       const [authReady, setAuthReady] = useState(false);
@@ -2141,14 +2492,37 @@
           if (lastDbToastRef.current.msg === code && now - lastDbToastRef.current.at < 15000) return;
           lastDbToastRef.current = { at: now, msg: code };
           let text = 'Veritabanı hatası: ' + code;
-          if (/permission-denied/.test(code)) text = 'Veritabanı izni reddedildi. Firestore kurallarını kontrol et.';
-          else if (/resource-exhausted/.test(code)) text = 'Firebase günlük kotası doldu. Yarın sıfırlanır.';
+          if (/permission-denied/.test(code)) text = KNGL_MODU ? 'Bu işlem için yetkin yok.' : 'Veritabanı izni reddedildi. Firestore kurallarını kontrol et.';
+          else if (/resource-exhausted/.test(code)) text = KNGL_MODU ? 'Çok hızlı işlem yapıyorsun, biraz bekle.' : 'Firebase günlük kotası doldu. Yarın sıfırlanır.';
           else if (/admin-restricted|operation-not-allowed/.test(code)) text = 'Anonim giriş kapalı. Firebase Authentication\'dan aç.';
           else if (/unauthorized-domain/.test(code)) text = 'Bu site adresi Firebase\'de izinli değil (Authorized domains).';
           showToast(text);
         };
         dbStatusStore.listeners.add(onChange);
         return () => dbStatusStore.listeners.delete(onChange);
+      }, []);
+
+      // w.kngl veritabanı kural uyarıları (bağlantı hatası değil)
+      useEffect(() => {
+        const onUyari = () => {
+          const k = knglUyariStore.son || '';
+          const now = Date.now();
+          if (lastDbToastRef.current.msg === k && now - lastDbToastRef.current.at < 4000) return;
+          lastDbToastRef.current = { at: now, msg: k };
+          let text = 'Bu işlem için yetkin yok.';
+          if (/yavas-mod/.test(k)) text = 'Yavaş mod açık, biraz bekleyip tekrar yaz.';
+          else if (/uzaklastirildin/.test(k)) text = 'Sohbetten uzaklaştırıldın.';
+          else if (/abone-modu/.test(k)) text = 'Canlı sohbet şu an yalnızca abonelere açık.';
+          else if (/cok-hizli|resource-exhausted/.test(k)) text = 'Çok hızlı işlem yapıyorsun, biraz bekle.';
+          else if (/banli/.test(k)) text = 'Hesabın banlı olduğu için bu işlem yapılamaz.';
+          else if (/takip-gerekli/.test(k)) text = 'Mesaj göndermek için önce bu kişiyi takip etmelisin.';
+          else if (/engellendin/.test(k)) text = 'Bu kullanıcı mesaj isteğini reddetti.';
+          else if (/belge-cok-buyuk/.test(k)) text = 'Dosya çok büyük. Daha küçük bir dosya dene.';
+          else if (/not-found/.test(k)) text = 'Bu içerik artık yok (silinmiş olabilir).';
+          showToast(text);
+        };
+        knglUyariStore.listeners.add(onUyari);
+        return () => knglUyariStore.listeners.delete(onUyari);
       }, []);
       const [allUsers, setAllUsers] = useState({});
       const [posts, setPosts] = useState([]);
@@ -2501,7 +2875,9 @@
           { includeMetadataChanges: true },
           (snap) => {
             const map = stripPrivateMap(readLocalStore(STORAGE_KEYS.USERS, {}));
+            knglBilinenKullanicilar.clear();
             snap.forEach((d) => {
+              knglBilinenKullanicilar.add(d.id);
               map[d.id] = stripPrivate({ uid: d.id, ...d.data() });
             });
             if (!snap.metadata.fromCache) knglRouteRef.current.usersFromServer = true;
@@ -2652,7 +3028,32 @@
           onListenError
         );
 
+        // Site yeni sunucuya taşınınca eski sistemde açık kalan sayfalar kendini yeniler
+        const unsubTasima = KNGL_MODU
+          ? () => {}
+          : onSnapshot(
+              doc(db, 'artifacts', appId, 'public', 'data', 'config', 'wkngl_tasima'),
+              (s) => {
+                const d = s.exists() ? s.data() : null;
+                if (!d || !d.active) return;
+                let son = 0;
+                try {
+                  son = Number(sessionStorage.getItem('kngl_tasima_yenileme') || 0);
+                } catch (e) {}
+                if (Date.now() - son < 120000) return;
+                try {
+                  sessionStorage.setItem('kngl_tasima_yenileme', String(Date.now()));
+                } catch (e) {}
+                showToast('Site yeni sunucuya taşındı, sayfa yenileniyor...');
+                setTimeout(() => {
+                  window.location.replace(window.location.pathname + '?yenile=' + Date.now());
+                }, 1500);
+              },
+              () => {}
+            );
+
         return () => {
+          unsubTasima();
           unsubUsers();
           unsubPosts();
           unsubStories();
@@ -3017,15 +3418,29 @@
         setVoicePanelOpen(true);
       };
 
+      // w.kngl veritabanı: çevrimiçi sayısını sunucu sayar (herkesin aktiflik saatini indirmeye gerek yok)
+      const [knglPresence, setKnglPresence] = useState(null);
+      useEffect(() => {
+        if (!KNGL_MODU || !db || !authReady) return undefined;
+        const unsub = onSnapshot(
+          doc(db, 'artifacts', appId, 'public', 'data', 'config', 'presence'),
+          (s) => setKnglPresence(s.exists() ? s.data() : null),
+          () => {}
+        );
+        return () => unsub();
+      }, [authReady]);
+
       const siteUserStats = useMemo(() => {
         const validUsers = Object.values(allUsers).filter((u) => u && u.uid && !u.isBanned);
         const totalMembers = Math.max(validUsers.length, user && !user.isAnonymous ? 1 : 0);
         const onlineMembers = Math.max(
-          validUsers.filter((u) => u.uid === user?.uid || nowTick - (u.lastActiveAt || 0) < 3 * 60 * 1000).length,
+          KNGL_MODU && knglPresence && typeof knglPresence.online === 'number'
+            ? knglPresence.online
+            : validUsers.filter((u) => u.uid === user?.uid || nowTick - (u.lastActiveAt || 0) < 3 * 60 * 1000).length,
           user && !user.isAnonymous ? 1 : 0
         );
         return { totalMembers, onlineMembers };
-      }, [allUsers, user, nowTick]);
+      }, [allUsers, user, nowTick, knglPresence]);
 
       const allEmotesList = useMemo(() => {
         return [...KICK_STYLE_EMOTES, ...customEmotes];
@@ -3071,7 +3486,9 @@
           const updatedMap = { ...prev, [targetUid]: updatedUser };
           writeLocalStore(STORAGE_KEYS.USERS, updatedMap);
           if (db) { fbWrite(() => {
-            setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', targetUid), updatedUser, {
+            // w.kngl veritabanında sadece değişen alanlar gönderilir (eski kopya başkasının değişikliğini ezmesin)
+            const yazilacak = KNGL_MODU && knglBilinenKullanicilar.has(targetUid) ? patch : updatedUser;
+            setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', targetUid), yazilacak, {
               merge: true
             }).catch(reportDbError);
           }); }
@@ -5444,6 +5861,20 @@
         const amt = Math.max(1, Number(giftAmount) || 0);
         if (!isSiteManager && (currentProfile.points || 0) < amt) {
           showToast('Yeterli puanın bulunmuyor!');
+          return;
+        }
+        // w.kngl veritabanı: hediye sunucuda tek seferde yapılır (puan kandırılamaz)
+        if (KNGL_MODU && db) {
+          const hedefUye = giftTargetUser;
+          setGiftTargetUser(null);
+          knglCall(db, 'puanHediye', { hedef: hedefUye.uid, miktar: amt })
+            .then(() => {
+              sendUserNotification(hedefUye.uid, 'gift', `${currentProfile.displayName} sana +${amt} Puan hediye etti!`);
+              showToast(`${hedefUye.displayName} adlı üyeye +${amt} Puan hediye edildi!`);
+            })
+            .catch((err) => {
+              showToast(/yetersiz/.test(String(err && err.message)) ? 'Yeterli puanın bulunmuyor!' : 'Puan hediye edilemedi. Tekrar dene.');
+            });
           return;
         }
         if (!isSiteManager) {
@@ -8479,6 +8910,9 @@
                       )}
                     </div>
                   )}
+                  {settingsSection === 'security' && isSiteManager && (
+                    <KnglVeritabaniPaneli db={db} app={app} appIdDegeri={appId} showToast={showToast} />
+                  )}
                   {settingsSection === 'security' && (
                     <form
                       onSubmit={handleChangePassword}
@@ -9141,7 +9575,7 @@
                                       post.mediaChunks ? (
                                         <ChunkedVideo postId={post.mediaKey || post.id} total={post.mediaChunks} poster={post.poster} ready={post.mediaReady !== false} createdAt={post.createdAt} />
                                       ) : (
-                                        <video src={post.image} controls className="w-full max-h-96 object-contain" />
+                                        <video src={post.image} poster={post.poster || undefined} controls playsInline preload="metadata" className="w-full max-h-96 object-contain bg-black" />
                                       )
                                     ) : (
                                       <img
